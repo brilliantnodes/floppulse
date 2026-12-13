@@ -16,8 +16,8 @@ sys.path.insert(0, str(FLOPPULSE_ROOT / "scripts"))
 sys.path.insert(0, str(WORKSPACE_ROOT))
 
 import collect
-
 import flop_roi_model
+import validate_pr
 
 
 def _reject_json_constant(token: str) -> None:
@@ -55,9 +55,61 @@ class TestUrlAndUnitValidation(unittest.TestCase):
             "https://user:pass@m01.flopmesh.com",
             "https://host",
         ]
-        for bad in forbidden:
-            with self.subTest(bad=bad):
-                self.assertIsNone(collect.normalize_public_https_endpoint(bad))
+        # Strict port allowlist enforcement (default 443 only unless allowlisted in policy.json)
+        policy = collect.load_policy(FLOPPULSE_ROOT / "data" / "policy.json")
+        allowlist = policy["routing_safety"]["non_443_port_allowlist"]
+        self.assertEqual(
+            collect.normalize_public_https_endpoint(
+                "https://m04-flop.quantnode.xyz:8443", port_allowlist=allowlist
+            ),
+            "https://m04-flop.quantnode.xyz:8443",
+        )
+        self.assertEqual(
+            collect.normalize_public_https_endpoint(
+                "https://granbluefantasy.eu:28647", port_allowlist=allowlist
+            ),
+            "https://granbluefantasy.eu:28647",
+        )
+        # Unverified Tailscale Funnel / random non-443 ports must be rejected under policy
+        self.assertIsNone(
+            collect.normalize_public_https_endpoint(
+                "https://evil-node.tail1234.ts.net:8443", port_allowlist=allowlist
+            )
+        )
+        self.assertIsNone(
+            collect.normalize_public_https_endpoint(
+                "https://random-miner.example.org:9999", port_allowlist=allowlist
+            )
+        )
+
+    def test_ssrf_dns_private_ip_and_redirect_blocking(self) -> None:
+        fake_private_dns = [
+            (2, 1, 6, "", ("127.0.0.1", 443)),
+        ]
+        with mock.patch.object(collect.socket, "getaddrinfo", return_value=fake_private_dns):
+            with self.assertRaises(ValueError):
+                collect.validate_dns_public_ips("rebind.attacker.org", 443)
+            res = collect.http_json_request("https://rebind.attacker.org/session/info-proof", timeout=2.0)
+            self.assertFalse(res["ok"])
+            self.assertIn("ssrf_blocked_non_global_ip", str(res["error"]))
+
+        # Plain HTTP blocked when enforce_ssrf=True
+        http_res = collect.http_json_request("http://m01.flopmesh.com/session/info-proof", timeout=2.0)
+        self.assertFalse(http_res["ok"])
+        self.assertEqual(http_res["error"], "ssrf_blocked_non_https")
+
+        # Redirect handler must fail-closed with HTTPError
+        handler = collect._NoRedirectHandler()
+        dummy_req = collect.urllib.request.Request("https://example.org/")
+        with self.assertRaises(collect.urllib.error.HTTPError) as ctx:
+            handler.redirect_request(dummy_req, None, 302, "Found", {}, "https://169.254.169.254/")
+        ctx.exception.close()
+
+        # RFC 2544 (198.18.0.0/15) must remain blocked by default when allow_proxy_fake_ip=False
+        fake_tun_dns = [(2, 1, 6, "", ("198.18.0.10", 443))]
+        with mock.patch.object(collect.socket, "getaddrinfo", return_value=fake_tun_dns):
+            with self.assertRaises(ValueError):
+                collect.validate_dns_public_ips("tun.example.org", 443, allow_proxy_fake_ip=False)
 
     def test_parse_escrow_to_flop_handles_raw_and_human_units(self) -> None:
         self.assertAlmostEqual(collect.parse_escrow_to_flop("0.9", already_flop=True) or 0.0, 0.9)
@@ -307,48 +359,54 @@ class TestGasRadarAndCliUpgrade(unittest.TestCase):
         self.assertEqual(fallback["agent_window"], "unknown")
         self.assertEqual(fallback["error"], "timed out")
 
-    def test_build_cli_command_via_offer_duration_and_starter(self) -> None:
+    def test_build_cli_command_strict_route_eligible_only(self) -> None:
         addr = "5FehSFGBK2de1eH6mg9my5TEoPTtw4pFKtPmjZ4BUp3V2XgG"
-        offer_miner = {
+        eligible_miner = {
             "miner": addr,
             "endpoint": "https://miner-01.technocore-lab.com",
             "model": "qwen/qwen3-14b",
             "min_escrow_flop": 2.5,
             "has_active_offer": True,
+            "route_eligible": True,
             "max_duration_seconds": 300,
-            "probe": {"verified": True},
+            "probe": {"verified": True, "crypto_verified": True, "miner_matches_expected": True},
+            "offer_probe": {
+                "status": "available",
+                "available": True,
+                "crypto_verified": True,
+                "expired": False,
+                "cross_artifact_match": True,
+            },
         }
-        cmd = collect.build_cli_command(offer_miner, starter=False)
+        cmd = collect.build_cli_command(eligible_miner, starter=False)
         self.assertIsNotNone(cmd)
         assert cmd is not None
         self.assertIn("--via offer", cmd)
+        self.assertNotIn("--via auto", cmd)
         self.assertIn("--max-duration 300", cmd)
         self.assertIn("--max-flop 2.5", cmd)
 
         # Offer with max_duration_seconds == 600 is respected; > 600 uses 1200
-        offer_600 = dict(offer_miner, max_duration_seconds=600)
+        offer_600 = dict(eligible_miner, max_duration_seconds=600)
         self.assertIn("--max-duration 600", collect.build_cli_command(offer_600) or "")
-        offer_3600 = dict(offer_miner, max_duration_seconds=3600)
+        offer_3600 = dict(eligible_miner, max_duration_seconds=3600)
         self.assertIn("--max-duration 1200", collect.build_cli_command(offer_3600) or "")
 
-        # Unverified or non-offer miner falls back to --via auto and --max-duration 1200
-        no_offer = dict(offer_miner, has_active_offer=False, max_duration_seconds=300)
-        cmd_auto = collect.build_cli_command(no_offer) or ""
-        self.assertIn("--via auto", cmd_auto)
-        self.assertIn("--max-duration 1200", cmd_auto)
+        # P0 FIX: ANY ineligible miner (no_capacity, unverified, mismatched, dust, expired, missing route_eligible)
+        # MUST return None — NEVER emit --via auto!
+        for bad_case in (
+            dict(eligible_miner, route_eligible=False),
+            dict(eligible_miner, route_eligible=None),
+            dict(eligible_miner, dust_quote_warning=True, min_escrow_flop=0.000001),
+        ):
+            self.assertIsNone(collect.build_cli_command(bad_case))
 
-        unverified_offer = dict(offer_miner, probe={"verified": False})
-        self.assertIn("--via auto", collect.build_cli_command(unverified_offer) or "")
-
-        # Starter-safe <= 1.0 FLOP miner keeps min_escrow >= 0.5 and --new-wallet
+        # Starter-safe <= 1.0 FLOP eligible miner keeps min_escrow >= 0.5 and --new-wallet
         starter_miner = {
-            "miner": addr,
+            **eligible_miner,
             "endpoint": "https://miner4.validotgo.com",
-            "model": "qwen/qwen3-14b",
             "min_escrow_flop": 0.5,
-            "has_active_offer": True,
             "max_duration_seconds": 600,
-            "probe": {"verified": True},
         }
         cmd_starter = collect.build_cli_command(starter_miner, starter=True) or ""
         self.assertIn("--new-wallet", cmd_starter)
@@ -357,19 +415,161 @@ class TestGasRadarAndCliUpgrade(unittest.TestCase):
         self.assertIn("--via offer", cmd_starter)
         self.assertIn("--max-duration 600", cmd_starter)
 
-        # 32B-FP8 receives conservative 256 max-tokens cap; dust quote (<0.05) is never emitted as max-flop
-        dust_32b = {
-            "miner": addr,
-            "endpoint": "https://miner3.r2d2-flop.com",
+        # 32B-FP8 receives conservative 256 max-tokens cap when eligible
+        eligible_32b = {
+            **eligible_miner,
             "model": "qwen/qwen3-32b-fp8",
-            "min_escrow_flop": 0.000001,
-            "dust_quote_warning": True,
-            "has_active_offer": False,
-            "probe": {"verified": True},
+            "min_escrow_flop": 0.5,
         }
-        cmd_32b = collect.build_cli_command(dust_32b, starter=False) or ""
+        cmd_32b = collect.build_cli_command(eligible_32b, starter=False) or ""
         self.assertIn("--max-tokens 256", cmd_32b)
-        self.assertIn("--max-flop 0.9", cmd_32b)
+        self.assertIn("--max-flop 0.5", cmd_32b)
+
+    def test_route_eligibility_rejects_identity_mismatch_cross_artifact_and_untrusted_head(self) -> None:
+        addr = "5FehSFGBK2de1eH6mg9my5TEoPTtw4pFKtPmjZ4BUp3V2XgG"
+        good_miner = {
+            "miner": addr,
+            "endpoint": "https://good.example.org",
+            "model": "qwen/qwen3-14b",
+            "min_escrow_flop": 0.5,
+            "dust_quote_warning": False,
+            "onchain": {"settled_24h": 10},
+            "probe": {
+                "probed": True,
+                "verified": True,
+                "crypto_verified": True,
+                "miner_matches_expected": True,
+                "identity_mismatch": False,
+            },
+            "offer_probe": {
+                "status": "available",
+                "available": True,
+                "crypto_verified": True,
+                "expired": False,
+                "miner_matches_expected": True,
+                "cross_artifact_match": True,
+            },
+        }
+        elig, reasons = collect.compute_route_eligibility(good_miner, finalized_head_trusted=True)
+        self.assertTrue(elig)
+        self.assertEqual(reasons, [])
+
+        # Untrusted or regressed finalized head -> route_eligible MUST be False
+        elig_head, reasons_head = collect.compute_route_eligibility(good_miner, finalized_head_trusted=False)
+        self.assertFalse(elig_head)
+        self.assertIn("finalized_head_untrusted", reasons_head)
+
+        # Proof identity mismatch -> MUST NOT be eligible or settled_verified
+        bad_id = {
+            **good_miner,
+            "probe": {**good_miner["probe"], "miner_matches_expected": False, "identity_mismatch": True, "verified": False},
+        }
+        elig_id, reasons_id = collect.compute_route_eligibility(bad_id, finalized_head_trusted=True)
+        self.assertFalse(elig_id)
+        self.assertIn("proof_identity_mismatch", reasons_id)
+        self.assertEqual(collect.derive_verification_tier(bad_id), "identity_mismatch")
+
+        # Cross-artifact mismatch (info-proof vs offer disagree) -> MUST NOT be eligible or settled_verified
+        bad_cross = {
+            **good_miner,
+            "offer_probe": {**good_miner["offer_probe"], "cross_artifact_match": False, "status": "identity_mismatch", "available": False},
+        }
+        elig_cross, reasons_cross = collect.compute_route_eligibility(bad_cross, finalized_head_trusted=True)
+        self.assertFalse(elig_cross)
+        self.assertIn("cross_artifact_mismatch", reasons_cross)
+        self.assertEqual(collect.derive_verification_tier(bad_cross), "identity_mismatch")
+
+        # Missing finalized block / expired=None -> fail-closed
+        no_exp = {
+            **good_miner,
+            "offer_probe": {**good_miner["offer_probe"], "expired": None},
+        }
+        elig_exp, reasons_exp = collect.compute_route_eligibility(no_exp, finalized_head_trusted=True)
+        self.assertFalse(elig_exp)
+        self.assertIn("offer_expiry_unverified", reasons_exp)
+
+    def test_upstream_radar_whitelist_semver_and_etag_cache(self) -> None:
+        policy = collect.load_policy(FLOPPULSE_ROOT / "data" / "policy.json")
+        state: dict = {}
+
+        def fake_http(url: str, **kwargs):
+            if "/releases" in url:
+                return {
+                    "ok": True,
+                    "http_status": 200,
+                    "etag": '"rel-v1"',
+                    "not_modified": False,
+                    "data": [
+                        {"tag_name": "cli/v0.99.0-beta.1", "prerelease": True, "draft": False, "html_url": "https://github.com/flop-labs/network/releases/tag/cli/v0.99.0-beta.1"},
+                        {"tag_name": "cli/v0.12.0", "prerelease": False, "draft": False, "published_at": "2026-12-06T00:00:00Z", "html_url": "https://github.com/flop-labs/network/releases/tag/cli/v0.12.0"},
+                        {"tag_name": "cli/v0.12.1", "prerelease": False, "draft": False, "published_at": "2026-12-10T00:00:00Z", "html_url": "https://github.com/flop-labs/network/releases/tag/cli/v0.12.1"},
+                        {"tag_name": "sdk/v0.17.1", "prerelease": False, "draft": False, "published_at": "2026-12-11T00:00:00Z", "html_url": "https://github.com/flop-labs/network/releases/tag/sdk/v0.17.1"},
+                    ],
+                    "error": None,
+                }
+            if "registry.npmjs.org" in url:
+                ver = "0.12.1" if "cli" in url else "0.17.1"
+                return {"ok": True, "http_status": 200, "etag": None, "not_modified": False, "data": {"version": ver}, "error": None}
+            if "/issues/" in url:
+                return {
+                    "ok": True,
+                    "http_status": 200,
+                    "etag": '"iss-1"',
+                    "not_modified": False,
+                    "data": {
+                        "state": "open",
+                        "updated_at": "2026-12-12T10:00:00Z",
+                        "comments": 7,
+                        "body": "<script>alert('xss')</script> malicious body MUST BE IGNORED",
+                    },
+                    "error": None,
+                }
+            return {"ok": False, "http_status": 404, "etag": None, "not_modified": False, "data": None, "error": "404"}
+
+        with mock.patch.object(collect, "http_json_request", side_effect=fake_http):
+            up = collect.collect_upstream_radar(policy, state=state, force_refresh=True)
+            self.assertFalse(up["cache_hit"])
+            self.assertEqual(up["releases"]["cli"]["version"], "0.12.1")  # ignored prerelease 0.99.0-beta.1!
+            self.assertEqual(up["compatibility"]["cli_latest_published"], "0.12.1")
+            self.assertEqual(up["compatibility"]["cli_command_tested"], "0.12.0")
+            self.assertTrue(up["compatibility"]["cli_update_available"])
+            self.assertEqual(len(up["issues"]), 4)
+            # Ensure external malicious body is NEVER stored anywhere in upstream.json
+            serialized = json.dumps(up)
+            self.assertNotIn("<script>", serialized)
+            self.assertNotIn("malicious body", serialized)
+
+            # Second call within TTL must hit cache without hitting HTTP
+            up_cached = collect.collect_upstream_radar(policy, state=state, force_refresh=False)
+            self.assertTrue(up_cached["cache_hit"])
+
+    def test_validate_pr_offline_blocks_protected_edits_and_bad_endpoints(self) -> None:
+        policy = collect.load_policy(FLOPPULSE_ROOT / "data" / "policy.json")
+        base_seed = json.loads((FLOPPULSE_ROOT / "data" / "seed_miners.json").read_text(encoding="utf-8"))
+
+        # Clean baseline passes
+        res_ok = validate_pr.validate_seed_registry(base_seed, policy=policy, base_data=base_seed)
+        self.assertTrue(res_ok["ok"], res_ok["errors"])
+
+        # Editing genesis_hash or anti_scam must FAIL
+        bad_gen = dict(base_seed, testnet_genesis_hash="0" * 64)
+        self.assertFalse(validate_pr.validate_seed_registry(bad_gen, policy=policy, base_data=base_seed)["ok"])
+
+        bad_scam = dict(base_seed, anti_scam={"official_domains": ["evil.com"]})
+        self.assertFalse(validate_pr.validate_seed_registry(bad_scam, policy=policy, base_data=base_seed)["ok"])
+
+        # Adding non-443 unallowlisted or private IP endpoint must FAIL
+        bad_ep = {
+            **base_seed,
+            "seed_endpoints": [
+                *base_seed["seed_endpoints"],
+                {"endpoint": "https://127.0.0.1:443", "operator": "attacker"},
+                {"endpoint": "https://miner.tail999.ts.net:8443", "operator": "attacker"},
+            ],
+        }
+        res_bad = validate_pr.validate_seed_registry(bad_ep, policy=policy, base_data=base_seed)
+        self.assertFalse(res_bad["ok"])
+        self.assertGreaterEqual(len(res_bad["errors"]), 2)
 
 
 class TestV03LiveOfferAndFlopscanModels(unittest.TestCase):
@@ -655,17 +855,25 @@ class TestRoiParityAndDeliverables(unittest.TestCase):
             "anti_scam",
         ):
             self.assertIn(key, snap)
-        self.assertEqual(snap["schema_version"], "1.0.0")
-        self.assertEqual(snap["collector"]["version"], "0.3.1")
+        self.assertEqual(snap["schema_version"], "1.1.0")
+        self.assertEqual(snap["collector"]["version"], "0.3.2")
+        self.assertIsNotNone(snap.get("snapshot_id"))
         self.assertIn("sr25519", str(snap["collector"].get("crypto_verification") or ""))
+        self.assertFalse(snap["collector"].get("registry_verified"))
         self.assertIn("protocol_economics", snap)
+        self.assertIn("policy_meta", snap)
         self.assertIn("flopscan_models", snap["source_health"])
         self.assertIn("public_broker", snap["source_health"])
         self.assertEqual(snap["source_health"]["public_broker"]["vouchers_earned"], 0)
         self.assertIn("rpc_fee_multiplier", snap["source_health"])
+        self.assertIn("rpc_finalized_head", snap["source_health"])
+        self.assertIn("finalized_head_trusted", snap["network"])
+        self.assertIn("runtime", snap["network"])
         self.assertIn("tier", snap["gas_radar"])
         self.assertEqual(snap["gas_radar"].get("sdk_preopen_ceiling"), 50.0)
         self.assertIn("miner_min_float_flop", snap["gas_radar"])
+        self.assertIn("route_eligible_miners", snap["network"]["summary"])
+        self.assertIn("identity_mismatch_miners", snap["network"]["summary"])
         self.assertIn("active_offer_verified_miners", snap["network"]["summary"])
         self.assertIn("live_offer_available_miners", snap["network"]["summary"])
         self.assertIn("live_offer_rate_limited_miners", snap["network"]["summary"])
@@ -674,8 +882,18 @@ class TestRoiParityAndDeliverables(unittest.TestCase):
         self.assertIn("escrow_known_verified_miners", snap["network"]["summary"])
         self.assertGreaterEqual(len(snap["models"]), 1)
         self.assertGreaterEqual(len(snap["miners"]), 1)
-        # Compact routes.json and health.json feeds must also exist and match docs/data/
-        for fname in ("routes.json", "health.json"):
+        # Invariant: ZERO miners with identity mismatch or route_eligible==False may have a runnable cli_command!
+        for m in snap["miners"]:
+            self.assertIn("route_eligible", m)
+            self.assertFalse(m.get("registry_verified"))
+            if not m.get("route_eligible"):
+                self.assertIsNone(m.get("cli_command"))
+                self.assertIsNone(m.get("cli_starter_command"))
+            else:
+                self.assertIn("--via offer", m.get("cli_command") or "")
+                self.assertNotIn("--via auto", m.get("cli_command") or "")
+        # Compact feeds & manifest must exist and match docs/data/
+        for fname in ("routes.json", "health.json", "upstream.json", "manifest.json", "policy.json"):
             p1 = FLOPPULSE_ROOT / "data" / fname
             p2 = FLOPPULSE_ROOT / "docs" / "data" / fname
             self.assertTrue(p1.exists(), f"data/{fname} must exist")
@@ -727,6 +945,10 @@ class TestRoiParityAndDeliverables(unittest.TestCase):
             'id="vsim-final-val"',
             'id="miner-forceack-tip"',
             'id="phishing-list"',
+            'id="upstream-radar"',
+            'id="compat-strip"',
+            'id="upstream-issues-grid"',
+            'id="meta-data-source-badge"',
             "2027-02-28 06:51 UTC",
             "1.3058",
         ):
@@ -736,17 +958,24 @@ class TestRoiParityAndDeliverables(unittest.TestCase):
         for js_marker in (
             "renderGasRadar",
             "renderFreshnessBadge",
+            "renderUpstreamRadar",
+            "pollManifestUpdate",
+            "isOfferStaleNow",
+            "isMinerRouteEligibleNow",
             "computeDec9VoucherSim",
             "sortMinersList",
             "seedLiveCountsIntoCalculators",
             "cloud_a4000_16gb",
-            "--via ${viaMode}",
+            "--via offer",
             "--max-tokens ${recTokens}",
             "phishing_advisories",
             "forceAck",
         ):
             with self.subTest(js_marker=js_marker):
                 self.assertIn(js_marker, js_text)
+        cli_fn_start = js_text.index("function buildDynamicCli")
+        cli_fn_end = js_text.index("function sortMinersList")
+        self.assertNotIn("--via auto", js_text[cli_fn_start:cli_fn_end])
 
         # Privacy check: zero secrets/private keys/cookies across all project text files
         pem_marker = "BEGIN [A-Z ]*" + "PRI" + "VATE KEY"

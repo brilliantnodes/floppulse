@@ -1,0 +1,89 @@
+{
+  "schema_version": "1.0.0",
+  "policy_version": "2026-12-13.1",
+  "notes": "Human-reviewed compatibility, routing safety, port exceptions, and whitelisted upstream trackers. External feeds MUST NEVER overwrite this file.",
+  "compatibility": {
+    "cli_command_tested_version": "0.12.0",
+    "sdk_verifier_installed_version": "0.17.1",
+    "tested_runtime_spec_versions": [
+      1014047,
+      1014049
+    ],
+    "sdk_preopen_fee_ceiling": 50.0,
+    "runtime_fee_multiplier_cap": 100.0,
+    "gas_low_threshold": 15.0
+  },
+  "routing_safety": {
+    "dust_escrow_floor_flop": 0.05,
+    "starter_safe_max_escrow_flop": 1.0,
+    "offer_stale_after_seconds": 480,
+    "default_allowed_ports": [
+      443
+    ],
+    "non_443_port_allowlist": [
+      {
+        "host_suffix": ".quantnode.xyz",
+        "ports": [
+          8443
+        ],
+        "operator": "quantnode"
+      },
+      {
+        "host": "granbluefantasy.eu",
+        "ports": [
+          28645,
+          28646,
+          28647,
+          28648
+        ],
+        "operator": "granbluefantasy"
+      },
+      {
+        "host": "flop-m1.phantomregister.com",
+        "ports": [
+          42161
+        ],
+        "operator": "phantomregister"
+      }
+    ]
+  },
+  "data_plane": {
+    "r2_public_base_url": "https://floppulse-data.chsey.xyz",
+    "manifest_poll_seconds": 60,
+    "fallback_local_base_url": "./data"
+  },
+  "upstream_tracker": {
+    "repo": "flop-labs/network",
+    "cache_ttl_seconds": 1800,
+    "npm_packages": {
+      "cli": "@flop-labs/cli",
+      "sdk": "@flop-labs/sdk"
+    },
+    "tracked_issues": [
+      {
+        "number": 3326,
+        "category": "vouchers",
+        "title_zh": "12/9 凭证重算讨论：未上架 32B-FP8 大 prefill 刷量对全网 G_n 占比影响",
+        "title_en": "Dec 9 voucher recount: unlisted 32B-FP8 mega-prefill loops vs Gateway G_n share"
+      },
+      {
+        "number": 3331,
+        "category": "policy",
+        "title_zh": "12/9 凭证重算是否追溯历史或设立官方 cutoff 区块",
+        "title_en": "Dec 9 voucher recount policy: retroactive vs announced cutoff block"
+      },
+      {
+        "number": 3362,
+        "category": "policy",
+        "title_zh": "12/9 规则澄清请求：固定单价、cutoff 块、Agent 凭证是否同步重算",
+        "title_en": "Dec 9 clarification: fixed price, cutoff block & Agent voucher treatment"
+      },
+      {
+        "number": 3390,
+        "category": "cli_safety",
+        "title_zh": "CLI 端点预检（preflight）与 `flop channel timeout` 卡死通道回收提案",
+        "title_en": "CLI pre-open reachability preflight & `flop channel timeout` recovery"
+      }
+    ]
+  }
+}

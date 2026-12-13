@@ -13,6 +13,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import datetime as dt
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -20,6 +21,7 @@ import math
 import os
 import re
 import secrets
+import socket
 import ssl
 import statistics
 import subprocess
@@ -31,9 +33,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-COLLECTOR_VERSION = "0.3.1"
+COLLECTOR_VERSION = "0.3.2"
 USER_AGENT = f"FlopPulse-Collector/{COLLECTOR_VERSION} (+https://github.com/mashutong/floppulse)"
 VERIFY_CRYPTO_SCRIPT = Path(__file__).resolve().parent / "verify_crypto.mjs"
+DEFAULT_POLICY_PATH = Path(__file__).resolve().parent.parent / "data" / "policy.json"
 TESTNET_GENESIS_HASH = (
     "918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800"
 )
@@ -246,8 +249,80 @@ def parse_escrow_to_flop(raw_value: Any, *, already_flop: bool = False) -> float
     return round(num, 6)
 
 
-def normalize_public_https_endpoint(url: Any) -> str | None:
-    """Validate and normalize a public HTTPS miner base URL (SSRF-safe)."""
+def load_policy(policy_path: Path | None = None) -> dict[str, Any]:
+    """Load human-reviewed policy.json (read-only governance baseline; never overwritten externally)."""
+    path = policy_path or DEFAULT_POLICY_PATH
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {
+        "schema_version": "1.0.0",
+        "policy_version": "fallback",
+        "compatibility": {
+            "cli_command_tested_version": "0.12.0",
+            "sdk_verifier_installed_version": "0.17.1",
+            "tested_runtime_spec_versions": [1014047, 1014049],
+            "sdk_preopen_fee_ceiling": SDK_PREOPEN_FEE_CEILING,
+            "runtime_fee_multiplier_cap": RUNTIME_FEE_MULTIPLIER_CAP,
+            "gas_low_threshold": GAS_LOW_THRESHOLD,
+        },
+        "routing_safety": {
+            "dust_escrow_floor_flop": DUST_ESCROW_FLOOR_FLOP,
+            "starter_safe_max_escrow_flop": STARTER_SAFE_MAX_ESCROW_FLOP,
+            "offer_stale_after_seconds": 480,
+            "default_allowed_ports": [443],
+            "non_443_port_allowlist": [],
+        },
+        "data_plane": {
+            "r2_public_base_url": "https://floppulse-data.chsey.xyz",
+            "manifest_poll_seconds": 60,
+            "fallback_local_base_url": "./data",
+        },
+        "upstream_tracker": {
+            "repo": "flop-labs/network",
+            "cache_ttl_seconds": 1800,
+            "npm_packages": {"cli": "@flop-labs/cli", "sdk": "@flop-labs/sdk"},
+            "tracked_issues": [],
+        },
+    }
+
+
+def is_port_allowed(
+    host: str,
+    port: int | None,
+    port_allowlist: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Allow port 443 by default; permit non-443 ports only when explicitly allowlisted."""
+    if port is None or port == 443:
+        return True
+    if port_allowlist is None:
+        return True
+    host_l = host.lower().rstrip(".")
+    for entry in port_allowlist:
+        if not isinstance(entry, dict):
+            continue
+        ports = entry.get("ports")
+        if not isinstance(ports, list) or port not in ports:
+            continue
+        exact = str(entry.get("host") or "").strip().lower().rstrip(".")
+        suffix = str(entry.get("host_suffix") or "").strip().lower().rstrip(".")
+        if exact and host_l == exact:
+            return True
+        if suffix and host_l.endswith(suffix) and len(host_l) > len(suffix):
+            return True
+    return False
+
+
+def normalize_public_https_endpoint(
+    url: Any,
+    *,
+    port_allowlist: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Validate and normalize a public HTTPS miner base URL (SSRF-safe + optional port policy)."""
     if not isinstance(url, str):
         return None
     raw = url.strip()
@@ -294,23 +369,123 @@ def normalize_public_https_endpoint(url: Any) -> str | None:
         return None
     if port is not None and (port <= 0 or port > 65535):
         return None
+    if not is_port_allowed(host, port, port_allowlist):
+        return None
     host_part = f"{host}:{port}" if port and port != 443 else host
     return f"https://{host_part}"
+
+
+_ALLOW_PROXY_FAKE_IP = False
+_FAKE_IP_BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def validate_dns_public_ips(
+    host: str,
+    port: int,
+    *,
+    allow_proxy_fake_ip: bool | None = None,
+) -> list[str]:
+    """Resolve DNS and verify EVERY resolved IP is globally routable (anti-SSRF / anti-rebinding)."""
+    allow_fake = _ALLOW_PROXY_FAKE_IP if allow_proxy_fake_ip is None else allow_proxy_fake_ip
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError("dns_no_records")
+    ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        is_allowed_fake = (
+            allow_fake
+            and isinstance(ip_obj, ipaddress.IPv4Address)
+            and ip_obj in _FAKE_IP_BENCHMARK_NET
+        )
+        if not is_allowed_fake and (not ip_obj.is_global or ip_obj.is_multicast or ip_obj.is_reserved):
+            raise ValueError(f"ssrf_blocked_non_global_ip:{ip_str}")
+        if ip_str not in ips:
+            ips.append(ip_str)
+    if not ips:
+        raise ValueError("dns_no_valid_ips")
+    return ips
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect blocker: prevents 3xx SSRF pivots to private IPs or other origins."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect_blocked:{code}",
+            headers,
+            fp,
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that dials a pre-validated public IP while preserving TLS SNI & cert verification."""
+
+    def __init__(self, host: str, port: int | None = None, *, pinned_ip: str, timeout: float = 10.0) -> None:
+        ctx = ssl.create_default_context()
+        super().__init__(host, port=port, timeout=timeout, context=ctx)
+        self._pinned_ip = pinned_ip
+        self._sni_host = host
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_ip: str) -> None:
+        super().__init__()
+        self._pinned_ip = pinned_ip
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        pinned_ip = self._pinned_ip
+
+        def _factory(host: str, port: int | None = None, **kwargs: Any) -> _PinnedHTTPSConnection:
+            return _PinnedHTTPSConnection(
+                host,
+                port=port,
+                pinned_ip=pinned_ip,
+                timeout=kwargs.get("timeout", 10.0),
+            )
+
+        return self.do_open(_factory, req)
 
 
 def http_json_request(
     url: str,
     *,
     method: str = "GET",
-    payload: dict[str, Any] | None = None,
+    payload: dict[str, Any] | list[Any] | None = None,
     timeout: float = 10.0,
+    extra_headers: dict[str, str] | None = None,
+    enforce_ssrf: bool = True,
+    allow_304: bool = False,
 ) -> dict[str, Any]:
-    """Perform a fault-tolerant JSON HTTP request with latency & error capture."""
+    """Perform a hardened, no-redirect, DNS-pinned JSON HTTP request with latency, ETag & error capture."""
+    parsed = urllib.parse.urlparse(url)
+    if enforce_ssrf and parsed.scheme.lower() != "https":
+        return {
+            "ok": False,
+            "http_status": None,
+            "latency_ms": 0.0,
+            "acao": None,
+            "etag": None,
+            "not_modified": False,
+            "data": None,
+            "error": "ssrf_blocked_non_https",
+        }
+
     body_bytes = None
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
     }
+    if extra_headers:
+        headers.update(extra_headers)
     if payload is not None:
         body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -318,19 +493,29 @@ def http_json_request(
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
     t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if enforce_ssrf:
+            host = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port or 443
+            ips = validate_dns_public_ips(host, port)
+            opener = urllib.request.build_opener(_NoRedirectHandler(), _PinnedHTTPSHandler(ips[0]))
+        else:
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             raw_text = resp.read(2_500_000).decode("utf-8", errors="replace")
             elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
             acao = resp.headers.get("Access-Control-Allow-Origin")
+            etag = resp.headers.get("ETag")
             try:
-                parsed = json.loads(raw_text)
+                parsed_json = json.loads(raw_text)
             except json.JSONDecodeError as exc:
                 return {
                     "ok": False,
                     "http_status": status,
                     "latency_ms": elapsed_ms,
                     "acao": acao,
+                    "etag": etag,
+                    "not_modified": False,
                     "data": None,
                     "error": f"invalid JSON: {exc}",
                 }
@@ -339,11 +524,26 @@ def http_json_request(
                 "http_status": status,
                 "latency_ms": elapsed_ms,
                 "acao": acao,
-                "data": parsed,
+                "etag": etag,
+                "not_modified": False,
+                "data": parsed_json,
                 "error": None,
             }
     except urllib.error.HTTPError as exc:
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        etag = exc.headers.get("ETag") if exc.headers else None
+        acao = exc.headers.get("Access-Control-Allow-Origin") if exc.headers else None
+        if allow_304 and exc.code == 304:
+            return {
+                "ok": True,
+                "http_status": 304,
+                "latency_ms": elapsed_ms,
+                "acao": acao,
+                "etag": etag,
+                "not_modified": True,
+                "data": None,
+                "error": None,
+            }
         snippet = ""
         with contextlib.suppress(OSError, http.client.HTTPException):
             snippet = exc.read(400).decode("utf-8", errors="replace").strip()
@@ -351,7 +551,9 @@ def http_json_request(
             "ok": False,
             "http_status": exc.code,
             "latency_ms": elapsed_ms,
-            "acao": exc.headers.get("Access-Control-Allow-Origin") if exc.headers else None,
+            "acao": acao,
+            "etag": etag,
+            "not_modified": False,
             "data": None,
             "error": f"HTTP {exc.code}: {snippet[:180]}" if snippet else f"HTTP {exc.code}",
         }
@@ -359,6 +561,7 @@ def http_json_request(
         urllib.error.URLError,
         TimeoutError,
         OSError,
+        ValueError,
         http.client.HTTPException,
         ssl.SSLError,
     ) as exc:
@@ -368,6 +571,8 @@ def http_json_request(
             "http_status": None,
             "latency_ms": elapsed_ms,
             "acao": None,
+            "etag": None,
+            "not_modified": False,
             "data": None,
             "error": str(exc)[:220],
         }
@@ -722,14 +927,18 @@ def build_gas_radar(
 def fetch_next_fee_multiplier_rpc(
     rpc_url: str = TESTNET_RPC_URL,
     *,
+    block_hash: str | None = None,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """Query TransactionPayment.NextFeeMultiplier via pure-stdlib JSON-RPC POST."""
+    """Query TransactionPayment.NextFeeMultiplier via pure-stdlib JSON-RPC POST (optionally pinned to block_hash)."""
+    params: list[Any] = [NEXT_FEE_MULTIPLIER_STORAGE_KEY]
+    if block_hash:
+        params.append(block_hash)
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "state_getStorage",
-        "params": [NEXT_FEE_MULTIPLIER_STORAGE_KEY],
+        "params": params,
     }
     return http_json_request(rpc_url, method="POST", payload=payload, timeout=timeout)
 
@@ -739,39 +948,387 @@ def fetch_finalized_block_rpc(
     *,
     timeout: float = 10.0,
 ) -> int | None:
-    """Query latest finalized block number via JSON-RPC (fallback when FLOPScan /api/stats returns 503)."""
-    head_res = http_json_request(
-        rpc_url,
-        method="POST",
-        payload={"jsonrpc": "2.0", "id": 2, "method": "chain_getFinalizedHead", "params": []},
-        timeout=timeout,
-    )
-    if not head_res.get("ok") or not isinstance(head_res.get("data"), dict):
+    """Query latest finalized block number via JSON-RPC."""
+    bundle = fetch_chain_finalized_rpc(rpc_url, timeout=timeout, include_fee_storage=False)
+    return bundle.get("finalized_block")
+
+
+def fetch_chain_finalized_rpc(
+    rpc_url: str = TESTNET_RPC_URL,
+    *,
+    timeout: float = 10.0,
+    include_fee_storage: bool = True,
+    max_attempts: int = 4,
+    min_block: int | None = None,
+) -> dict[str, Any]:
+    """Pin one finalized_hash and query header, runtime spec_version, and NextFeeMultiplier in ONE JSON-RPC batch.
+
+    Uses retry-on-UnknownBlock and retry-on-lagging-replica (load-balanced RPC replicas behind
+    testnet.flop.network occasionally lag behind the head). Every returned field is guaranteed
+    to come from the exact same finalized_hash.
+    """
+    last_err = "finalized_head_unavailable"
+    last_http_status: int | None = None
+    last_latency = 0.0
+    best_lagging_result: dict[str, Any] | None = None
+
+    for attempt in range(max(1, max_attempts)):
+        head_res = http_json_request(
+            rpc_url,
+            method="POST",
+            payload={"jsonrpc": "2.0", "id": 2, "method": "chain_getFinalizedHead", "params": []},
+            timeout=timeout,
+        )
+        last_http_status = head_res.get("http_status")
+        last_latency = head_res.get("latency_ms") or 0.0
+        if not head_res.get("ok") or not isinstance(head_res.get("data"), dict):
+            last_err = head_res.get("error") or "chain_getFinalizedHead_failed"
+            if attempt + 1 < max_attempts:
+                time.sleep(0.35)
+            continue
+
+        head_hash = head_res["data"].get("result")
+        if not isinstance(head_hash, str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", head_hash.strip()):
+            last_err = "invalid_finalized_head_hash"
+            if attempt + 1 < max_attempts:
+                time.sleep(0.35)
+            continue
+        head_hash = head_hash.strip().lower()
+
+        batch: list[dict[str, Any]] = [
+            {"jsonrpc": "2.0", "id": 3, "method": "chain_getHeader", "params": [head_hash]},
+            {"jsonrpc": "2.0", "id": 4, "method": "state_getRuntimeVersion", "params": [head_hash]},
+        ]
+        if include_fee_storage:
+            batch.append(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "state_getStorage",
+                    "params": [NEXT_FEE_MULTIPLIER_STORAGE_KEY, head_hash],
+                }
+            )
+
+        batch_res = http_json_request(rpc_url, method="POST", payload=batch, timeout=timeout)
+        last_http_status = batch_res.get("http_status") or last_http_status
+        batch_lat = batch_res.get("latency_ms") or 0.0
+        if not batch_res.get("ok") or not isinstance(batch_res.get("data"), list):
+            last_err = batch_res.get("error") or "rpc_batch_failed"
+            if attempt + 1 < max_attempts:
+                time.sleep(0.35)
+            continue
+
+        by_id = {
+            item.get("id"): item
+            for item in batch_res["data"]
+            if isinstance(item, dict) and "id" in item
+        }
+        hdr_item = by_id.get(3) or {}
+        rt_item = by_id.get(4) or {}
+        fee_item = by_id.get(5) or {}
+
+        hdr = hdr_item.get("result")
+        fin_block: int | None = None
+        if isinstance(hdr, dict) and isinstance(hdr.get("number"), str):
+            with contextlib.suppress(ValueError):
+                fin_block = int(hdr["number"], 16)
+
+        if fin_block is None or fin_block <= 0:
+            last_err = (
+                f"rpc_replica_block_missing:{head_hash[:10]}"
+                if hdr is None
+                else "chain_getHeader_failed"
+            )
+            if attempt + 1 < max_attempts:
+                time.sleep(0.35)
+            continue
+
+        rt = rt_item.get("result") if isinstance(rt_item.get("result"), dict) else {}
+        fee_ok = isinstance(fee_item.get("result"), str) and not fee_item.get("error")
+        fee_storage_response = {
+            "ok": fee_ok,
+            "http_status": batch_res.get("http_status"),
+            "latency_ms": batch_lat,
+            "acao": batch_res.get("acao"),
+            "data": fee_item if isinstance(fee_item, dict) else None,
+            "error": None
+            if fee_ok
+            else (
+                str(fee_item.get("error"))[:180]
+                if fee_item.get("error")
+                else "empty_fee_storage_in_batch"
+            ),
+        }
+        candidate = {
+            "ok": True,
+            "finalized_block": fin_block,
+            "finalized_hash": head_hash,
+            "spec_version": _safe_int(rt.get("specVersion")),
+            "spec_name": str(rt.get("specName") or "").strip() or None,
+            "impl_version": _safe_int(rt.get("implVersion")),
+            "transaction_version": _safe_int(rt.get("transactionVersion")),
+            "fee_storage_response": fee_storage_response,
+            "http_status": last_http_status,
+            "latency_ms": round(last_latency + batch_lat, 1),
+            "error": None,
+        }
+        if min_block is not None and fin_block < min_block:
+            last_err = f"rpc_replica_lagging:{fin_block}<{min_block}"
+            if best_lagging_result is None or fin_block > (best_lagging_result.get("finalized_block") or 0):
+                best_lagging_result = candidate
+            if attempt + 1 < max_attempts:
+                time.sleep(0.35)
+            continue
+        return candidate
+
+    if best_lagging_result is not None:
+        return best_lagging_result
+
+    return {
+        "ok": False,
+        "finalized_block": None,
+        "finalized_hash": None,
+        "spec_version": None,
+        "spec_name": None,
+        "impl_version": None,
+        "transaction_version": None,
+        "fee_storage_response": {
+            "ok": False,
+            "http_status": last_http_status,
+            "latency_ms": last_latency,
+            "acao": None,
+            "data": None,
+            "error": last_err,
+        },
+        "http_status": last_http_status,
+        "latency_ms": last_latency,
+        "error": last_err,
+    }
+
+
+def _parse_semver(version_str: str | None) -> tuple[int, int, int] | None:
+    if not isinstance(version_str, str):
         return None
-    head_hash = head_res["data"].get("result")
-    if not isinstance(head_hash, str) or not head_hash.startswith("0x"):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", version_str.strip())
+    if not m:
         return None
-    hdr_res = http_json_request(
-        rpc_url,
-        method="POST",
-        payload={"jsonrpc": "2.0", "id": 3, "method": "chain_getHeader", "params": [head_hash]},
-        timeout=timeout,
-    )
-    if not hdr_res.get("ok") or not isinstance(hdr_res.get("data"), dict):
-        return None
-    hdr = hdr_res["data"].get("result")
-    if not isinstance(hdr, dict) or not isinstance(hdr.get("number"), str):
-        return None
-    try:
-        return int(hdr["number"], 16)
-    except ValueError:
-        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _max_semver(v1: str | None, v2: str | None) -> str | None:
+    p1 = _parse_semver(v1)
+    p2 = _parse_semver(v2)
+    if p1 and p2:
+        return v1 if p1 >= p2 else v2
+    return v1 if p1 else (v2 if p2 else None)
+
+
+def collect_upstream_radar(
+    policy: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+    timeout: float = 8.0,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Read-only official release, npm, and whitelisted issue tracker (ETag/TTL cached; never mutates policy)."""
+    tracker = policy.get("upstream_tracker") if isinstance(policy.get("upstream_tracker"), dict) else {}
+    compat = policy.get("compatibility") if isinstance(policy.get("compatibility"), dict) else {}
+    repo = str(tracker.get("repo") or "flop-labs/network").strip()
+    ttl = max(60, _safe_int(tracker.get("cache_ttl_seconds")) or 1800)
+    npm_pkgs = tracker.get("npm_packages") if isinstance(tracker.get("npm_packages"), dict) else {}
+    tracked_issues = tracker.get("tracked_issues") if isinstance(tracker.get("tracked_issues"), list) else []
+
+    st = state if isinstance(state, dict) else {}
+    cache = st.get("upstream_cache") if isinstance(st.get("upstream_cache"), dict) else {}
+    cached_data = cache.get("data") if isinstance(cache.get("data"), dict) else None
+    etags = cache.get("etags") if isinstance(cache.get("etags"), dict) else {}
+    now_epoch = time.time()
+    fetched_epoch = _safe_float(cache.get("fetched_at_epoch")) or 0.0
+
+    def _enrich_compat(payload: dict[str, Any], *, cache_hit: bool) -> dict[str, Any]:
+        cli_gh = ((payload.get("releases") or {}).get("cli") or {}).get("version")
+        sdk_gh = ((payload.get("releases") or {}).get("sdk") or {}).get("version")
+        cli_npm = ((payload.get("npm") or {}).get("cli") or {}).get("version")
+        sdk_npm = ((payload.get("npm") or {}).get("sdk") or {}).get("version")
+        cli_latest = _max_semver(cli_gh, cli_npm)
+        sdk_latest = _max_semver(sdk_gh, sdk_npm)
+        cli_tested = str(compat.get("cli_command_tested_version") or "0.12.0")
+        sdk_installed = str(compat.get("sdk_verifier_installed_version") or "0.17.1")
+        p_cli_lat, p_cli_tst = _parse_semver(cli_latest), _parse_semver(cli_tested)
+        p_sdk_lat, p_sdk_ins = _parse_semver(sdk_latest), _parse_semver(sdk_installed)
+        out = dict(payload)
+        out["cache_hit"] = cache_hit
+        out["checked_at_utc"] = utc_now_iso()
+        out["policy_version"] = policy.get("policy_version")
+        out["compatibility"] = {
+            "cli_latest_published": cli_latest,
+            "cli_command_tested": cli_tested,
+            "cli_update_available": bool(p_cli_lat and p_cli_tst and p_cli_lat > p_cli_tst),
+            "sdk_latest_published": sdk_latest,
+            "sdk_verifier_installed": sdk_installed,
+            "sdk_update_available": bool(p_sdk_lat and p_sdk_ins and p_sdk_lat > p_sdk_ins),
+            "tested_runtime_spec_versions": compat.get("tested_runtime_spec_versions") or [1014047, 1014049],
+        }
+        return out
+
+    if not force_refresh and cached_data and (now_epoch - fetched_epoch) < ttl:
+        return _enrich_compat(cached_data, cache_hit=True)
+
+    gh_headers: dict[str, str] = {"Accept": "application/vnd.github+json"}
+    gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if gh_token:
+        gh_headers["Authorization"] = f"Bearer {gh_token.strip()}"
+
+    errors: list[str] = []
+    new_etags = dict(etags)
+    prev_releases = (cached_data or {}).get("releases") if isinstance((cached_data or {}).get("releases"), dict) else {}
+    prev_npm = (cached_data or {}).get("npm") if isinstance((cached_data or {}).get("npm"), dict) else {}
+    prev_issues_map = {
+        _safe_int(i.get("number")): i
+        for i in ((cached_data or {}).get("issues") or [])
+        if isinstance(i, dict) and _safe_int(i.get("number")) is not None
+    }
+
+    # 1. Official GitHub Releases (non-draft, non-prerelease, strict semver selection)
+    rel_headers = dict(gh_headers)
+    if etags.get("releases"):
+        rel_headers["If-None-Match"] = str(etags["releases"])
+    rel_url = f"https://api.github.com/repos/{repo}/releases?per_page=40"
+    rel_res = http_json_request(rel_url, timeout=timeout, extra_headers=rel_headers, allow_304=True)
+    releases_out: dict[str, Any] = dict(prev_releases)
+    if rel_res.get("etag"):
+        new_etags["releases"] = rel_res["etag"]
+    if rel_res.get("not_modified"):
+        pass
+    elif rel_res.get("ok") and isinstance(rel_res.get("data"), list):
+        best: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+        for item in rel_res["data"]:
+            if not isinstance(item, dict) or item.get("draft") or item.get("prerelease"):
+                continue
+            tag = str(item.get("tag_name") or "").strip()
+            for prefix, key in (("cli/v", "cli"), ("sdk/v", "sdk"), ("node/v", "node")):
+                if tag.startswith(prefix):
+                    ver = tag[len(prefix):]
+                    sv = _parse_semver(ver)
+                    if sv and (key not in best or sv > best[key][0]):
+                        best[key] = (
+                            sv,
+                            {
+                                "tag": tag,
+                                "version": ver,
+                                "published_at": item.get("published_at"),
+                                "html_url": item.get("html_url"),
+                            },
+                        )
+        for key, (_, info) in best.items():
+            releases_out[key] = info
+    else:
+        errors.append(f"releases:{rel_res.get('error') or 'fetch_failed'}")
+
+    # 2. Official npm registry latest versions
+    npm_out: dict[str, Any] = dict(prev_npm)
+    for role, pkg_name in npm_pkgs.items():
+        if not isinstance(pkg_name, str) or not pkg_name.strip():
+            continue
+        encoded = urllib.parse.quote(pkg_name.strip(), safe="@/")
+        npm_url = f"https://registry.npmjs.org/{encoded}/latest"
+        n_res = http_json_request(npm_url, timeout=timeout)
+        if n_res.get("ok") and isinstance(n_res.get("data"), dict):
+            ver = str(n_res["data"].get("version") or "").strip()
+            if _parse_semver(ver):
+                npm_out[str(role)] = {
+                    "package": pkg_name.strip(),
+                    "version": ver,
+                    "url": f"https://www.npmjs.com/package/{pkg_name.strip()}",
+                }
+        else:
+            errors.append(f"npm:{role}:{n_res.get('error') or 'fetch_failed'}")
+
+    # 3. Whitelisted official issues (ONLY structured metadata; titles come from local policy.json, NEVER external body!)
+    issues_out: list[dict[str, Any]] = []
+    for spec in tracked_issues:
+        if not isinstance(spec, dict):
+            continue
+        num = _safe_int(spec.get("number"))
+        if num is None or num <= 0:
+            continue
+        etag_key = f"issue:{num}"
+        i_headers = dict(gh_headers)
+        if etags.get(etag_key):
+            i_headers["If-None-Match"] = str(etags[etag_key])
+        i_url = f"https://api.github.com/repos/{repo}/issues/{num}"
+        i_res = http_json_request(i_url, timeout=timeout, extra_headers=i_headers, allow_304=True)
+        if i_res.get("etag"):
+            new_etags[etag_key] = i_res["etag"]
+        prev_item = prev_issues_map.get(num) or {}
+        if i_res.get("not_modified") and prev_item:
+            issues_out.append(
+                {
+                    "number": num,
+                    "category": str(spec.get("category") or "general"),
+                    "title_zh": str(spec.get("title_zh") or f"Issue #{num}"),
+                    "title_en": str(spec.get("title_en") or f"Issue #{num}"),
+                    "state": prev_item.get("state") or "unknown",
+                    "updated_at": prev_item.get("updated_at"),
+                    "comments": prev_item.get("comments"),
+                    "html_url": f"https://github.com/{repo}/issues/{num}",
+                }
+            )
+        elif i_res.get("ok") and isinstance(i_res.get("data"), dict):
+            idata = i_res["data"]
+            issues_out.append(
+                {
+                    "number": num,
+                    "category": str(spec.get("category") or "general"),
+                    "title_zh": str(spec.get("title_zh") or f"Issue #{num}"),
+                    "title_en": str(spec.get("title_en") or f"Issue #{num}"),
+                    "state": str(idata.get("state") or "unknown").lower(),
+                    "updated_at": idata.get("updated_at"),
+                    "comments": _safe_int(idata.get("comments")),
+                    "html_url": f"https://github.com/{repo}/issues/{num}",
+                }
+            )
+        else:
+            errors.append(f"issue:{num}:{i_res.get('error') or 'fetch_failed'}")
+            issues_out.append(
+                {
+                    "number": num,
+                    "category": str(spec.get("category") or "general"),
+                    "title_zh": str(spec.get("title_zh") or f"Issue #{num}"),
+                    "title_en": str(spec.get("title_en") or f"Issue #{num}"),
+                    "state": prev_item.get("state") or "unavailable",
+                    "updated_at": prev_item.get("updated_at"),
+                    "comments": prev_item.get("comments"),
+                    "html_url": f"https://github.com/{repo}/issues/{num}",
+                }
+            )
+
+    base_payload = {
+        "schema_version": "1.0.0",
+        "repo": repo,
+        "fetched_at_utc": utc_now_iso(),
+        "degraded": bool(errors),
+        "errors": errors,
+        "releases": releases_out,
+        "npm": npm_out,
+        "issues": issues_out,
+    }
+    enriched = _enrich_compat(base_payload, cache_hit=False)
+    if isinstance(state, dict):
+        state["upstream_cache"] = {
+            "fetched_at_epoch": now_epoch,
+            "etags": new_etags,
+            "data": base_payload,
+        }
+    return enriched
 
 
 def ingest_directory_records(
     directory: dict[str, Any],
     payload: Any,
     hash_to_slug: dict[str, str],
+    *,
+    port_allowlist: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Normalize records from heterogeneous community directory schemas."""
     kind = directory.get("kind", "miners_api")
@@ -803,7 +1360,9 @@ def ingest_directory_records(
             if addr and SS58_RE.match(addr):
                 onchain_by_addr[addr] = stats
 
-            endpoint = normalize_public_https_endpoint(item.get("endpoint"))
+            endpoint = normalize_public_https_endpoint(
+                item.get("endpoint"), port_allowlist=port_allowlist
+            )
             if not endpoint:
                 continue
             records.append(
@@ -833,7 +1392,8 @@ def ingest_directory_records(
                 continue
             offer = item.get("offer") if isinstance(item.get("offer"), dict) else {}
             endpoint = normalize_public_https_endpoint(
-                item.get("endpoint") or offer.get("endpoint")
+                item.get("endpoint") or offer.get("endpoint"),
+                port_allowlist=port_allowlist,
             )
             if not endpoint:
                 continue
@@ -874,7 +1434,9 @@ def ingest_directory_records(
     for item in items:
         if not isinstance(item, dict):
             continue
-        endpoint = normalize_public_https_endpoint(item.get("endpoint"))
+        endpoint = normalize_public_https_endpoint(
+            item.get("endpoint"), port_allowlist=port_allowlist
+        )
         if not endpoint:
             continue
         addr = str(item.get("miner") or item.get("address") or "").strip()
@@ -1028,18 +1590,81 @@ def run_batch_crypto_verify(
     return parsed
 
 
+def compute_route_eligibility(
+    miner: dict[str, Any],
+    *,
+    finalized_head_trusted: bool = True,
+    dust_floor_flop: float = DUST_ESCROW_FLOOR_FLOP,
+) -> tuple[bool, list[str]]:
+    """Single source of truth for whether FlopPulse may emit a runnable direct-session payment command."""
+    reasons: list[str] = []
+    if not finalized_head_trusted:
+        reasons.append("finalized_head_untrusted")
+
+    probe = miner.get("probe") if isinstance(miner.get("probe"), dict) else {}
+    if not probe.get("probed"):
+        reasons.append("not_probed")
+    else:
+        if probe.get("miner_matches_expected") is False or probe.get("identity_mismatch"):
+            reasons.append("proof_identity_mismatch")
+        if probe.get("crypto_verified") is not True:
+            reasons.append("proof_not_crypto_verified")
+        if probe.get("verified") is not True:
+            reasons.append("proof_not_verified")
+
+    op = miner.get("offer_probe") if isinstance(miner.get("offer_probe"), dict) else {}
+    if not op:
+        reasons.append("offer_not_probed")
+    else:
+        if op.get("status") != "available" or op.get("available") is not True:
+            reasons.append(f"offer_{op.get('status') or 'unavailable'}")
+        if op.get("crypto_verified") is not True:
+            reasons.append("offer_not_crypto_verified")
+        if op.get("expired") is True:
+            reasons.append("offer_expired")
+        elif op.get("expired") is not False:
+            reasons.append("offer_expiry_unverified")
+        if op.get("miner_matches_expected") is False:
+            reasons.append("offer_identity_mismatch")
+        if op.get("cross_artifact_match") is not True:
+            reasons.append("cross_artifact_mismatch")
+
+    escrow = _safe_float(miner.get("min_escrow_flop"))
+    if miner.get("dust_quote_warning") or escrow is None or escrow < dust_floor_flop:
+        reasons.append("dust_or_missing_escrow")
+    if not miner.get("miner") or not miner.get("endpoint") or not miner.get("model"):
+        reasons.append("missing_routing_fields")
+
+    # Deduplicate preserving order
+    deduped = list(dict.fromkeys(reasons))
+    return (len(deduped) == 0, deduped)
+
+
 def derive_verification_tier(miner: dict[str, Any]) -> str:
-    """Classify miner into explicit 4-layer trust tiers."""
+    """Classify miner into explicit trust tiers (rejects identity mismatches & unverified expiries)."""
     probe = miner.get("probe") or {}
     if not probe.get("probed"):
         return "unprobed"
+    if probe.get("miner_matches_expected") is False or probe.get("identity_mismatch"):
+        return "identity_mismatch"
     if not probe.get("verified"):
         return "failed"
     if probe.get("crypto_verified") is not True:
         return "format_only"
 
     op = miner.get("offer_probe") if isinstance(miner.get("offer_probe"), dict) else {}
-    offer_ok = op.get("status") == "available" and op.get("crypto_verified") is True
+    if op.get("status") == "identity_mismatch" or op.get("miner_matches_expected") is False:
+        return "identity_mismatch"
+    if op.get("cross_artifact_match") is False:
+        return "identity_mismatch"
+
+    route_flag = miner.get("route_eligible")
+    offer_ok = (
+        op.get("status") == "available"
+        and op.get("crypto_verified") is True
+        and op.get("expired") is not True
+        and (route_flag is not False)
+    )
     onchain = miner.get("onchain") or {}
     settled = _safe_int(onchain.get("settled_24h")) or 0
     if offer_ok and settled > 0:
@@ -1320,37 +1945,37 @@ def compute_health_score(miner: dict[str, Any]) -> int:
 
 
 def build_cli_command(miner: dict[str, Any], *, starter: bool = False) -> str | None:
-    """Construct verified `flop` CLI 0.12.0 direct-session command (runtime 1014047)."""
+    """Construct verified `flop` direct-session command ONLY for strictly `route_eligible` miners.
+
+    Never emits `--via auto` or runnable payment commands for unverified, mismatched, full,
+    rate-limited, dust, expired, or untrusted-head endpoints.
+    """
+    if miner.get("route_eligible") is not True:
+        return None
     addr = miner.get("miner")
     ep = miner.get("endpoint")
     model = miner.get("model")
     if not addr or not ep or not model:
         return None
     min_escrow = _safe_float(miner.get("min_escrow_flop"))
-    is_dust = bool(miner.get("dust_quote_warning")) or (
-        min_escrow is not None and min_escrow < DUST_ESCROW_FLOOR_FLOP
-    )
-    if is_dust:
-        min_escrow = None
+    if (
+        min_escrow is None
+        or min_escrow < DUST_ESCROW_FLOOR_FLOP
+        or bool(miner.get("dust_quote_warning"))
+    ):
+        return None
 
     if starter:
-        if min_escrow is None:
-            max_flop = 0.9
-        elif min_escrow <= STARTER_SAFE_MAX_ESCROW_FLOP:
+        if min_escrow <= STARTER_SAFE_MAX_ESCROW_FLOP:
             max_flop = max(0.5, min_escrow)
         else:
             max_flop = min_escrow
     else:
-        max_flop = max(DUST_ESCROW_FLOOR_FLOP, min_escrow) if min_escrow is not None else 0.9
+        max_flop = max(DUST_ESCROW_FLOOR_FLOP, min_escrow)
     max_flop_str = f"{max_flop:.2f}".rstrip("0").rstrip(".")
 
-    has_offer = bool(miner.get("has_active_offer"))
-    probe = miner.get("probe")
-    is_verified = True if not isinstance(probe, dict) else bool(probe.get("verified"))
-    via_mode = "offer" if (has_offer and is_verified) else "auto"
-
     offer_dur = _safe_int(miner.get("max_duration_seconds"))
-    if has_offer and offer_dur is not None and 0 < offer_dur <= 600:
+    if offer_dur is not None and 0 < offer_dur <= 600:
         max_duration = offer_dur
     else:
         max_duration = 1200
@@ -1367,7 +1992,7 @@ def build_cli_command(miner: dict[str, Any], *, starter: bool = False) -> str | 
         f"--max-flop {max_flop_str} "
         f"--max-tokens {rec_tokens} "
         f"--max-duration {max_duration} "
-        f"--via {via_mode} "
+        f"--via offer "
         f'--prompt "Summarize Proof of Inference in two concise sentences."'
     )
 
@@ -1600,6 +2225,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def build_routes_feed(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Build compact read-only routes.json feed for third-party Agents and diagnostic tools."""
     gas = snapshot.get("gas_radar") or {}
+    net = snapshot.get("network") or {}
+    rt = net.get("runtime") or {}
     verified_routes = []
     for m in snapshot.get("miners") or []:
         probe = m.get("probe") or {}
@@ -1614,11 +2241,15 @@ def build_routes_feed(snapshot: dict[str, Any]) -> dict[str, Any]:
                 "precision": m.get("precision"),
                 "gn_per_token": m.get("gn_per_token"),
                 "recommended_max_tokens": m.get("recommended_max_tokens"),
+                "route_eligible": bool(m.get("route_eligible") is True),
+                "route_ineligible_reasons": m.get("route_ineligible_reasons") or [],
+                "registry_verified": bool(m.get("registry_verified", False)),
                 "verification_tier": m.get("verification_tier"),
                 "crypto_verified": probe.get("crypto_verified"),
                 "latency_ms": probe.get("latency_ms"),
                 "offer_status": op.get("status") if op else ("directory" if m.get("has_active_offer") else "unprobed"),
                 "offer_crypto_verified": op.get("crypto_verified") if op else None,
+                "cross_artifact_match": op.get("cross_artifact_match") if op else None,
                 "min_escrow_flop": m.get("min_escrow_flop"),
                 "max_duration_blocks": op.get("max_duration_blocks") if op else m.get("max_duration_blocks"),
                 "expiry_block": op.get("expiry_block") if op else None,
@@ -1632,10 +2263,15 @@ def build_routes_feed(snapshot: dict[str, Any]) -> dict[str, Any]:
             }
         )
     return {
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
+        "snapshot_id": snapshot.get("snapshot_id"),
         "generated_at_utc": snapshot.get("generated_at_utc"),
         "collector": snapshot.get("collector"),
-        "finalized_block": (snapshot.get("network") or {}).get("finalized_block"),
+        "finalized_block": net.get("finalized_block"),
+        "finalized_hash": net.get("finalized_hash"),
+        "finalized_head_trusted": bool(net.get("finalized_head_trusted", False)),
+        "spec_version": rt.get("spec_version"),
+        "runtime_compatibility": rt.get("compatibility"),
         "gas_radar": {
             "next_fee_multiplier": gas.get("next_fee_multiplier"),
             "tier": gas.get("tier"),
@@ -1644,28 +2280,89 @@ def build_routes_feed(snapshot: dict[str, Any]) -> dict[str, Any]:
             "est_open_channel_fee_flop": gas.get("est_open_channel_fee_flop"),
             "est_settle_fee_flop": gas.get("est_settle_fee_flop"),
         },
-        "counts": (snapshot.get("network") or {}).get("summary"),
+        "counts": net.get("summary"),
         "routes": verified_routes,
     }
 
 
 def build_health_feed(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Build compact health.json feed covering source health, directory discovery/probe budgets, and gas."""
+    net = snapshot.get("network") or {}
     return {
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
+        "snapshot_id": snapshot.get("snapshot_id"),
         "generated_at_utc": snapshot.get("generated_at_utc"),
         "collector": snapshot.get("collector"),
-        "finalized_block": (snapshot.get("network") or {}).get("finalized_block"),
+        "finalized_block": net.get("finalized_block"),
+        "finalized_hash": net.get("finalized_hash"),
+        "finalized_head_trusted": bool(net.get("finalized_head_trusted", False)),
+        "runtime": net.get("runtime"),
         "gas_radar": snapshot.get("gas_radar"),
         "source_health": snapshot.get("source_health"),
         "directories": snapshot.get("directories"),
-        "summary": (snapshot.get("network") or {}).get("summary"),
+        "summary": net.get("summary"),
+    }
+
+
+def compute_snapshot_id(generated_at_utc: str, payload_bytes: bytes) -> str:
+    """Create a deterministic UTC-prefixed snapshot_id suitable for immutable R2 object prefixes."""
+    ts = re.sub(r"[^0-9TZ]", "", generated_at_utc or utc_now_iso())
+    digest = hashlib.sha256(payload_bytes).hexdigest()[:8]
+    return f"{ts}-{digest}"
+
+
+def build_manifest(
+    snapshot: dict[str, Any],
+    *,
+    snapshot_id: str,
+    policy: dict[str, Any] | None = None,
+    upstream: dict[str, Any] | None = None,
+    versioned_paths: bool = False,
+) -> dict[str, Any]:
+    """Build atomic manifest.json pointer for R2 / static polling frontends."""
+    net = snapshot.get("network") or {}
+    rt = net.get("runtime") or {}
+    summary = net.get("summary") or {}
+    pol = policy or {}
+    safety = pol.get("routing_safety") if isinstance(pol.get("routing_safety"), dict) else {}
+    prefix = f"snapshots/{snapshot_id}/" if versioned_paths else ""
+    return {
+        "schema_version": "1.1.0",
+        "snapshot_id": snapshot_id,
+        "generated_at_utc": snapshot.get("generated_at_utc"),
+        "collector_version": (snapshot.get("collector") or {}).get("version", COLLECTOR_VERSION),
+        "policy_version": pol.get("policy_version") or (snapshot.get("policy_meta") or {}).get("policy_version"),
+        "finalized_block": net.get("finalized_block"),
+        "finalized_hash": net.get("finalized_hash"),
+        "finalized_head_trusted": bool(net.get("finalized_head_trusted", False)),
+        "spec_version": rt.get("spec_version"),
+        "runtime_compatibility": rt.get("compatibility"),
+        "offer_stale_after_seconds": _safe_int(safety.get("offer_stale_after_seconds")) or 480,
+        "counts": {
+            "route_eligible_miners": summary.get("route_eligible_miners", 0),
+            "crypto_verified_miners": summary.get("crypto_verified_miners", 0),
+            "verified_ready_miners": summary.get("verified_ready_miners", 0),
+            "discovered_direct_miners": summary.get("discovered_direct_miners", 0),
+            "identity_mismatch_miners": summary.get("identity_mismatch_miners", 0),
+        },
+        "upstream_checked_at_utc": (upstream or {}).get("checked_at_utc"),
+        "files": {
+            "snapshot": f"{prefix}snapshot.json",
+            "routes": f"{prefix}routes.json",
+            "health": f"{prefix}health.json",
+            "upstream": "upstream.json",
+            "latest_snapshot": "snapshot.json",
+            "latest_routes": "routes.json",
+            "latest_health": "health.json",
+        },
     }
 
 
 def collect_snapshot(
     seed_path: Path,
     *,
+    policy_path: Path | None = None,
+    state: dict[str, Any] | None = None,
     max_probes: int = 320,
     probe_workers: int = 28,
     probe_timeout: float = 5.0,
@@ -1676,13 +2373,31 @@ def collect_snapshot(
 ) -> dict[str, Any]:
     """Run the full FlopPulse collection, cryptographic sr25519 verification, and live /session/offer pipeline."""
     seed_cfg = json.loads(seed_path.read_text(encoding="utf-8"))
+    policy = load_policy(policy_path)
+    compat_cfg = policy.get("compatibility") if isinstance(policy.get("compatibility"), dict) else {}
+    safety_cfg = policy.get("routing_safety") if isinstance(policy.get("routing_safety"), dict) else {}
+    dust_floor = _safe_float(safety_cfg.get("dust_escrow_floor_flop")) or DUST_ESCROW_FLOOR_FLOP
+    starter_max = _safe_float(safety_cfg.get("starter_safe_max_escrow_flop")) or STARTER_SAFE_MAX_ESCROW_FLOP
+    offer_stale_sec = _safe_int(safety_cfg.get("offer_stale_after_seconds")) or 480
+    port_allowlist = (
+        safety_cfg.get("non_443_port_allowlist")
+        if isinstance(safety_cfg.get("non_443_port_allowlist"), list)
+        else []
+    )
+    tested_specs = (
+        compat_cfg.get("tested_runtime_spec_versions")
+        if isinstance(compat_cfg.get("tested_runtime_spec_versions"), list)
+        else [1014047, 1014049]
+    )
+    cli_tested_version = str(compat_cfg.get("cli_command_tested_version") or "0.12.0")
+
     genesis_hash = _clean_hex(seed_cfg.get("testnet_genesis_hash") or TESTNET_GENESIS_HASH)
     directories = seed_cfg.get("directories", [])
     seed_endpoints = seed_cfg.get("seed_endpoints", [])
 
     source_health: dict[str, dict[str, Any]] = {}
 
-    # 1. Fetch official endpoints, RPC nextFeeMultiplier, RPC finalized block, & community directories concurrently
+    # 1. Fetch official endpoints, pinned finalized RPC bundle (block+runtime+fee), & community directories concurrently
     fetch_jobs: dict[str, tuple[str, float]] = {
         key: (url, OFFICIAL_ENDPOINT_TIMEOUTS.get(key, 10.0))
         for key, url in OFFICIAL_ENDPOINTS.items()
@@ -1693,25 +2408,33 @@ def collect_snapshot(
         )
         fetch_jobs[f"dir:{d['id']}"] = (d["url"], dir_timeout)
 
+    prev_fin_block_hint = (
+        _safe_int(state.get("last_finalized_block"))
+        if isinstance(state, dict)
+        else None
+    )
     raw_results: dict[str, dict[str, Any]] = {}
-    rpc_finalized_block: int | None = None
+    chain_bundle: dict[str, Any] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=18) as pool:
         future_map = {
             pool.submit(http_json_request, url, timeout=t): key
             for key, (url, t) in fetch_jobs.items()
         }
-        rpc_fut = pool.submit(fetch_next_fee_multiplier_rpc, TESTNET_RPC_URL, timeout=10.0)
-        future_map[rpc_fut] = "rpc:next_fee_multiplier"
-        fin_fut = pool.submit(fetch_finalized_block_rpc, TESTNET_RPC_URL, timeout=10.0)
-        future_map[fin_fut] = "rpc:finalized_block"
+        chain_fut = pool.submit(
+            fetch_chain_finalized_rpc,
+            TESTNET_RPC_URL,
+            timeout=10.0,
+            min_block=prev_fin_block_hint,
+        )
+        future_map[chain_fut] = "rpc:chain_bundle"
         for fut in concurrent.futures.as_completed(future_map):
             key = future_map[fut]
-            if key == "rpc:finalized_block":
-                rpc_finalized_block = fut.result()
+            if key == "rpc:chain_bundle":
+                chain_bundle = fut.result()
             else:
                 raw_results[key] = fut.result()
 
-    # 2. Parse official endpoints (including authoritative flopscan /api/models) & gas radar
+    # 2. Parse official endpoints (including authoritative flopscan /api/models) & same-block pinned RPC
     fm_res = raw_results["flopscan_models"]
     registry_by_slug, registry_by_hash, ref_price_per_gn = (
         parse_flopscan_models(fm_res["data"])
@@ -1749,8 +2472,6 @@ def collect_snapshot(
         "error": gw_res["error"] or ("empty_gateway_model_list" if gateway_models_count == 0 else None),
     }
 
-    # If official Gateway /v1/models returns 0 items, populate models table from authoritative on-chain registry
-    # while keeping gateway_models_count=0 and source_health.gateway_models="degraded" truthful.
     if not models and registry_by_slug:
         for slug_key, reg in sorted(
             registry_by_slug.items(),
@@ -1803,9 +2524,53 @@ def collect_snapshot(
         "error": scan_res["error"],
     }
 
-    finalized_block = rpc_finalized_block or (
-        _safe_int(flopscan_summary.get("latest_block")) if flopscan_summary else None
+    # STRICT P0 RULE: NEVER substitute FLOPScan latest_block for RPC finalized_block!
+    finalized_block: int | None = chain_bundle.get("finalized_block")
+    finalized_hash: str | None = chain_bundle.get("finalized_hash")
+    spec_version: int | None = chain_bundle.get("spec_version")
+    finalized_head_error: str | None = chain_bundle.get("error")
+    finalized_head_regressed = False
+    prev_fin_block = (
+        _safe_int(state.get("last_finalized_block"))
+        if isinstance(state, dict)
+        else None
     )
+    if finalized_block is None or finalized_block <= 0 or not finalized_hash:
+        finalized_head_trusted = False
+        finalized_head_error = finalized_head_error or "finalized_head_unavailable"
+    elif prev_fin_block is not None and finalized_block < prev_fin_block:
+        finalized_head_trusted = False
+        finalized_head_regressed = True
+        finalized_head_error = f"finalized_block_regressed:{finalized_block}<{prev_fin_block}"
+    else:
+        finalized_head_trusted = True
+        if isinstance(state, dict):
+            state["last_finalized_block"] = finalized_block
+            state["last_finalized_hash"] = finalized_hash
+
+    runtime_compatibility = (
+        "compatible"
+        if (spec_version is not None and spec_version in tested_specs)
+        else ("unknown" if spec_version is None else "unverified_new_runtime")
+    )
+    runtime_info = {
+        "spec_version": spec_version,
+        "spec_name": chain_bundle.get("spec_name"),
+        "impl_version": chain_bundle.get("impl_version"),
+        "transaction_version": chain_bundle.get("transaction_version"),
+        "tested_spec_versions": tested_specs,
+        "compatibility": runtime_compatibility,
+    }
+    source_health["rpc_finalized_head"] = {
+        "url": TESTNET_RPC_URL,
+        "status": "ok" if finalized_head_trusted else "degraded",
+        "http_status": chain_bundle.get("http_status"),
+        "latency_ms": chain_bundle.get("latency_ms"),
+        "finalized_block": finalized_block,
+        "finalized_hash": finalized_hash,
+        "regressed": finalized_head_regressed,
+        "error": finalized_head_error,
+    }
 
     broker_res = raw_results["public_broker"]
     broker_models = (
@@ -1829,18 +2594,26 @@ def collect_snapshot(
         "error": broker_res["error"],
     }
 
-    rpc_res = raw_results["rpc:next_fee_multiplier"]
+    rpc_res = chain_bundle.get("fee_storage_response") or {
+        "ok": False,
+        "http_status": None,
+        "latency_ms": 0.0,
+        "acao": None,
+        "data": None,
+        "error": "finalized_head_unavailable",
+    }
     gas_radar = build_gas_radar(rpc_res, rpc_url=TESTNET_RPC_URL)
+    gas_radar["pinned_finalized_hash"] = finalized_hash
     source_health["rpc_fee_multiplier"] = {
         "url": TESTNET_RPC_URL,
         "status": "ok" if gas_radar["status"] == "ok" else "degraded",
-        "http_status": rpc_res["http_status"],
-        "latency_ms": rpc_res["latency_ms"],
-        "acao": rpc_res["acao"],
+        "http_status": rpc_res.get("http_status"),
+        "latency_ms": rpc_res.get("latency_ms"),
+        "acao": rpc_res.get("acao"),
         "error": gas_radar["error"],
     }
 
-    # 3. Aggregate community directories + seed endpoints (track pre-budget discovery per directory)
+    # 3. Aggregate community directories + seed endpoints with strict port allowlist enforcement
     all_records: list[dict[str, Any]] = []
     onchain_by_addr: dict[str, dict[str, Any]] = {}
     directory_reports: list[dict[str, Any]] = []
@@ -1852,7 +2625,11 @@ def collect_snapshot(
             _count_raw_directory_rows(d.get("kind", "miners_api"), res["data"]) if res["ok"] else 0
         )
         recs, addr_stats = (
-            ingest_directory_records(d, res["data"], hash_to_slug) if res["ok"] else ([], {})
+            ingest_directory_records(
+                d, res["data"], hash_to_slug, port_allowlist=port_allowlist
+            )
+            if res["ok"]
+            else ([], {})
         )
         unique_eps = {r["endpoint"] for r in recs}
         dir_endpoint_sets[d["id"]] = unique_eps
@@ -1874,6 +2651,8 @@ def collect_snapshot(
                 "budget_skipped_endpoints": len(unique_eps),
                 "verified_endpoints": 0,
                 "crypto_verified_endpoints": 0,
+                "route_eligible_endpoints": 0,
+                "identity_mismatch_endpoints": 0,
                 "offer_available_endpoints": 0,
                 "offer_full_endpoints": 0,
                 "offer_rate_limited_endpoints": 0,
@@ -1883,7 +2662,7 @@ def collect_snapshot(
         )
 
     for s in seed_endpoints:
-        ep = normalize_public_https_endpoint(s.get("endpoint"))
+        ep = normalize_public_https_endpoint(s.get("endpoint"), port_allowlist=port_allowlist)
         if not ep:
             continue
         addr = str(s.get("miner") or "").strip()
@@ -1909,6 +2688,8 @@ def collect_snapshot(
     # 4. Actively probe endpoints with POST /session/info-proof
     crypto_mode = "skipped" if (skip_probes or skip_crypto_verify) else "unavailable_format_only"
     crypto_error: str | None = None
+    trusted_fin_for_verifier = finalized_block if finalized_head_trusted else None
+
     if not skip_probes and merged_miners:
         targets = select_probe_targets(
             merged_miners,
@@ -1935,7 +2716,6 @@ def collect_snapshot(
             if m["endpoint"] in target_eps:
                 pr = probe_results[m["endpoint"]]
                 m["probe"] = pr
-                # Authoritative live model from signed info-proof overrides directory hint
                 if pr.get("model_slug"):
                     m["model"] = pr["model_slug"]
                 if pr.get("precision"):
@@ -1954,11 +2734,12 @@ def collect_snapshot(
                     "signature_present": False,
                     "account_ss58": None,
                     "miner_matches_expected": None,
+                    "identity_mismatch": False,
                     "proof_version": None,
                     "error": "not_sampled_in_cap",
                 }
 
-        # 4a. Cryptographically verify all format-passing /session/info-proof responses via @flop-labs/sdk sr25519
+        # 4a. Cryptographically verify /session/info-proof & STRICTLY REJECT miner_matches_expected == False
         if not skip_crypto_verify:
             info_jobs = []
             for m in merged_miners:
@@ -1973,7 +2754,7 @@ def collect_snapshot(
                         }
                     )
             if info_jobs:
-                v_res = run_batch_crypto_verify(genesis_hash, finalized_block, info_jobs, [])
+                v_res = run_batch_crypto_verify(genesis_hash, trusted_fin_for_verifier, info_jobs, [])
                 if v_res.get("ok"):
                     crypto_mode = f"sdk-{v_res.get('sdk_version', '0.17.1')}-sr25519"
                     info_map = v_res.get("info_proofs") or {}
@@ -1984,14 +2765,28 @@ def collect_snapshot(
                         vr = info_map[ep]
                         pr = m["probe"]
                         is_ok = bool(vr.get("crypto_verified") is True)
+                        matches_expected = vr.get("miner_matches_expected")
+                        identity_mismatch = matches_expected is False
                         pr["crypto_verified"] = is_ok
-                        pr["verified"] = bool(pr.get("ready") and pr.get("genesis_match") and is_ok)
                         pr["account_ss58"] = vr.get("account_ss58")
-                        pr["miner_matches_expected"] = vr.get("miner_matches_expected")
+                        pr["account_hex"] = vr.get("account_hex")
+                        pr["enclave_key_hex"] = vr.get("enclave_key_hex")
+                        pr["model_hash_hex"] = vr.get("model_hash_hex")
+                        pr["precision_code"] = vr.get("precision_code")
+                        pr["miner_matches_expected"] = matches_expected
+                        pr["identity_mismatch"] = identity_mismatch
+                        pr["verified"] = bool(
+                            pr.get("ready")
+                            and pr.get("genesis_match")
+                            and is_ok
+                            and not identity_mismatch
+                        )
                         if vr.get("proof_version") is not None:
                             pr["proof_version"] = vr["proof_version"]
                         if not is_ok:
                             pr["error"] = str(vr.get("error") or "sr25519_signature_invalid")
+                        elif identity_mismatch:
+                            pr["error"] = "miner_identity_mismatch"
                         elif not m.get("miner") and vr.get("account_ss58"):
                             m["miner"] = vr["account_ss58"]
                 else:
@@ -2010,11 +2805,12 @@ def collect_snapshot(
                 "signature_present": False,
                 "account_ss58": None,
                 "miner_matches_expected": None,
+                "identity_mismatch": False,
                 "proof_version": None,
                 "error": "probes_skipped",
             }
 
-    # 4b. Actively probe verified miners via POST /session/offer to illuminate unlisted escrows & capacity
+    # 4b. Actively probe verified miners via POST /session/offer
     verified_miners = [m for m in merged_miners if m["probe"].get("verified")]
     if not skip_probes and not skip_offer_probes and verified_miners:
         offer_results: dict[str, dict[str, Any]] = {}
@@ -2024,7 +2820,7 @@ def collect_snapshot(
                     probe_miner_offer,
                     m["endpoint"],
                     timeout=offer_timeout,
-                    dust_floor_flop=DUST_ESCROW_FLOOR_FLOP,
+                    dust_floor_flop=dust_floor,
                 ): m["endpoint"]
                 for m in verified_miners
             }
@@ -2032,7 +2828,7 @@ def collect_snapshot(
                 ep = ofut_map[fut]
                 offer_results[ep] = fut.result()
 
-        # 4c. Cryptographically verify signed /session/offer payloads & check expiry against finalized block
+        # 4c. Cryptographically verify /session/offer + STRICT cross-artifact identity binding + finalized-head expiry
         if not skip_crypto_verify:
             offer_jobs = []
             miner_by_ep = {m["endpoint"]: m for m in verified_miners}
@@ -2046,24 +2842,52 @@ def collect_snapshot(
                         }
                     )
             if offer_jobs:
-                ov_res = run_batch_crypto_verify(genesis_hash, finalized_block, [], offer_jobs)
+                ov_res = run_batch_crypto_verify(genesis_hash, trusted_fin_for_verifier, [], offer_jobs)
                 if ov_res.get("ok"):
                     if crypto_mode == "unavailable_format_only":
                         crypto_mode = f"sdk-{ov_res.get('sdk_version', '0.17.1')}-sr25519"
                     offer_map = ov_res.get("offers") or {}
                     for ep, vr in offer_map.items():
                         op = offer_results.get(ep)
-                        if not op:
+                        m_ref = miner_by_ep.get(ep)
+                        if not op or not m_ref:
                             continue
+                        pr = m_ref.get("probe") or {}
                         sig_ok = bool(vr.get("crypto_verified") is True)
                         expired = vr.get("expired")
                         op["crypto_verified"] = sig_ok
                         op["expired"] = expired
                         op["miner_matches_expected"] = vr.get("miner_matches_expected")
+                        op["enclave_key_hex"] = vr.get("enclave_key_hex")
+                        op["model_hash_hex"] = vr.get("model_hash_hex")
+                        op["precision_code"] = vr.get("precision_code")
+
+                        # Strict cross-artifact identity consistency: info-proof MUST match offer
+                        mismatch_reason: str | None = None
+                        if vr.get("miner_matches_expected") is False:
+                            mismatch_reason = "offer_miner_mismatch_expected"
+                        elif not pr.get("account_hex") or vr.get("miner_hex") != pr.get("account_hex"):
+                            mismatch_reason = "offer_account_mismatch_proof"
+                        elif not pr.get("enclave_key_hex") or vr.get("enclave_key_hex") != pr.get("enclave_key_hex"):
+                            mismatch_reason = "offer_enclave_key_mismatch_proof"
+                        elif not pr.get("model_hash_hex") or vr.get("model_hash_hex") != pr.get("model_hash_hex"):
+                            mismatch_reason = "offer_model_hash_mismatch_proof"
+                        elif pr.get("precision_code") is None or vr.get("precision_code") != pr.get("precision_code"):
+                            mismatch_reason = "offer_precision_mismatch_proof"
+                        op["cross_artifact_match"] = mismatch_reason is None
+
                         if not sig_ok:
                             op["status"] = "invalid_signature"
                             op["available"] = False
                             op["error"] = str(vr.get("error") or "offer_sr25519_signature_invalid")
+                        elif mismatch_reason is not None:
+                            op["status"] = "identity_mismatch"
+                            op["available"] = False
+                            op["error"] = mismatch_reason
+                        elif not finalized_head_trusted or expired is None:
+                            op["status"] = "unverified_expiry"
+                            op["available"] = False
+                            op["error"] = "finalized_head_untrusted"
                         elif expired is True:
                             op["status"] = "expired_offer"
                             op["available"] = False
@@ -2106,7 +2930,7 @@ def collect_snapshot(
             elif op["status"] == "service_unavailable":
                 m["has_active_offer"] = False
                 m["offer_source"] = "live_probe_unavailable"
-            elif op["status"] in {"invalid_signature", "expired_offer"}:
+            elif op["status"] in {"invalid_signature", "expired_offer", "identity_mismatch", "unverified_expiry"}:
                 m["has_active_offer"] = False
                 m["offer_source"] = f"live_probe_{op['status']}"
             else:
@@ -2126,7 +2950,7 @@ def collect_snapshot(
         if isinstance(op, dict):
             op.pop("_raw_offer", None)
 
-    # 5. Enrich G_n metrics, starter-safety (0.05..1.0 FLOP), verification tier, health score, and CLI commands
+    # 5. Enrich G_n metrics, starter-safety, route_eligible, verification tier, health score, and CLI commands
     for m in merged_miners:
         slug_key = _normalize_model_slug(m.get("model"))
         reg = registry_by_slug.get(slug_key or "") or {}
@@ -2139,7 +2963,7 @@ def collect_snapshot(
 
         escrow = _safe_float(m.get("min_escrow_flop"))
         is_dust = bool(m.get("dust_quote_warning")) or (
-            escrow is not None and 0 < escrow < DUST_ESCROW_FLOOR_FLOP
+            escrow is not None and 0 < escrow < dust_floor
         )
         m["dust_quote_warning"] = is_dust
         if is_dust:
@@ -2148,13 +2972,21 @@ def collect_snapshot(
         else:
             m["starter_safe"] = (
                 True
-                if (escrow is not None and DUST_ESCROW_FLOOR_FLOP <= escrow <= STARTER_SAFE_MAX_ESCROW_FLOP)
+                if (escrow is not None and dust_floor <= escrow <= starter_max)
                 else (False if escrow is not None else None)
             )
             m["gn_per_flop_index"] = (
-                round(gn / escrow, 2) if (gn is not None and escrow is not None and escrow >= DUST_ESCROW_FLOOR_FLOP) else None
+                round(gn / escrow, 2) if (gn is not None and escrow is not None and escrow >= dust_floor) else None
             )
 
+        eligible, ineligible_reasons = compute_route_eligibility(
+            m,
+            finalized_head_trusted=finalized_head_trusted,
+            dust_floor_flop=dust_floor,
+        )
+        m["route_eligible"] = eligible
+        m["route_ineligible_reasons"] = ineligible_reasons
+        m["registry_verified"] = False  # Honest disclosure: sr25519 self-signed identity, not on-chain MinerRegistry
         m["verification_tier"] = derive_verification_tier(m)
         m["health_score"] = compute_health_score(m)
         m["cli_command"] = build_cli_command(m, starter=False)
@@ -2162,6 +2994,7 @@ def collect_snapshot(
 
     merged_miners.sort(
         key=lambda m: (
+            0 if m.get("route_eligible") else 1,
             0 if m["probe"].get("verified") else 1,
             -m["health_score"],
             m["probe"].get("latency_ms") if m["probe"].get("latency_ms") is not None else 999999.0,
@@ -2169,13 +3002,15 @@ def collect_snapshot(
         )
     )
 
-    # 5b. Populate per-directory pre-budget discovery vs probe/verification audit stats (Issue #4 transparency)
+    # 5b. Populate per-directory pre-budget discovery vs probe/verification audit stats
     miner_lookup = {m["endpoint"]: m for m in merged_miners}
     for drep in directory_reports:
         eps = dir_endpoint_sets.get(drep["id"], set())
         probed_n = 0
         verified_n = 0
         crypto_n = 0
+        elig_n = 0
+        mismatch_n = 0
         avail_n = 0
         full_n = 0
         rl_n = 0
@@ -2193,6 +3028,10 @@ def collect_snapshot(
                         crypto_n += 1
                 else:
                     fail_n += 1
+            if m.get("route_eligible"):
+                elig_n += 1
+            if m.get("verification_tier") == "identity_mismatch":
+                mismatch_n += 1
             op = m.get("offer_probe") if isinstance(m.get("offer_probe"), dict) else {}
             ost = op.get("status")
             if ost == "available":
@@ -2205,19 +3044,27 @@ def collect_snapshot(
         drep["budget_skipped_endpoints"] = max(0, len(eps) - probed_n)
         drep["verified_endpoints"] = verified_n
         drep["crypto_verified_endpoints"] = crypto_n
+        drep["route_eligible_endpoints"] = elig_n
+        drep["identity_mismatch_endpoints"] = mismatch_n
         drep["offer_available_endpoints"] = avail_n
         drep["offer_full_endpoints"] = full_n
         drep["offer_rate_limited_endpoints"] = rl_n
         drep["failed_or_unready_endpoints"] = fail_n
 
     verified_count = sum(1 for m in merged_miners if m["probe"].get("verified"))
-    crypto_verified_count = sum(1 for m in merged_miners if m["probe"].get("crypto_verified") is True)
+    crypto_verified_count = sum(
+        1 for m in merged_miners if m["probe"].get("verified") and m["probe"].get("crypto_verified") is True
+    )
+    route_eligible_count = sum(1 for m in merged_miners if m.get("route_eligible") is True)
+    identity_mismatch_count = sum(
+        1 for m in merged_miners if m.get("verification_tier") == "identity_mismatch"
+    )
     probed_count = sum(1 for m in merged_miners if m["probe"].get("probed"))
     starter_ready_count = sum(
-        1 for m in merged_miners if m["probe"].get("verified") and m.get("starter_safe") is True
+        1 for m in merged_miners if m.get("route_eligible") is True and m.get("starter_safe") is True
     )
     active_offer_ready_count = sum(
-        1 for m in merged_miners if m["probe"].get("verified") and m.get("has_active_offer")
+        1 for m in merged_miners if m.get("route_eligible") is True and m.get("has_active_offer")
     )
     live_offer_avail = sum(
         1
@@ -2272,13 +3119,13 @@ def collect_snapshot(
             continue
         mod = m["model"]
         verified_by_model[mod] = verified_by_model.get(mod, 0) + 1
-        op = m.get("offer_probe") if isinstance(m.get("offer_probe"), dict) else {}
-        if op.get("status") == "available" or m.get("has_active_offer"):
+        if m.get("route_eligible"):
             offer_avail_by_model[mod] = offer_avail_by_model.get(mod, 0) + 1
         esc = _safe_float(m.get("min_escrow_flop"))
         if (
-            esc is not None
-            and esc >= DUST_ESCROW_FLOOR_FLOP
+            m.get("route_eligible")
+            and esc is not None
+            and esc >= dust_floor
             and not m.get("dust_quote_warning")
             and (mod not in min_escrow_by_model or esc < min_escrow_by_model[mod])
         ):
@@ -2289,7 +3136,6 @@ def collect_snapshot(
         row["offer_available_miners"] = offer_avail_by_model.get(row["id"], 0)
         row["min_live_escrow_flop"] = min_escrow_by_model.get(row["id"])
 
-    # Build authoritative registry catalog for frontend Dec 9 compute/escrow voucher simulator
     catalog_by_slug: dict[str, dict[str, Any]] = {}
     for slug_key, rentry in registry_by_slug.items():
         catalog_by_slug[slug_key] = {
@@ -2318,9 +3164,11 @@ def collect_snapshot(
         key=lambda x: (-(x["gn_per_token"] or 0), x["id"]),
     )
 
-    return {
-        "schema_version": "1.0.0",
-        "generated_at_utc": utc_now_iso(),
+    generated_at = utc_now_iso()
+    snapshot: dict[str, Any] = {
+        "schema_version": "1.1.0",
+        "snapshot_id": None,
+        "generated_at_utc": generated_at,
         "collector": {
             "name": "FlopPulse-Collector",
             "version": COLLECTOR_VERSION,
@@ -2330,14 +3178,22 @@ def collect_snapshot(
             "crypto_verification_error": crypto_error,
             "max_probes_budget": max_probes,
             "testnet_genesis_hash": f"0x{genesis_hash}",
+            "registry_verified": False,
+        },
+        "policy_meta": {
+            "policy_version": policy.get("policy_version"),
+            "cli_command_tested_version": cli_tested_version,
+            "offer_stale_after_seconds": offer_stale_sec,
+            "non_443_port_allowlist_count": len(port_allowlist),
         },
         "protocol_economics": {
             "voucher_rule_date": "2026-12-09",
             "voucher_formula": "min(escrow_flop, G_n_processed * fixed_price_per_gn)",
             "epoch_price_per_gflop_flop": ref_price_per_gn,
-            "dust_escrow_floor_flop": DUST_ESCROW_FLOOR_FLOP,
+            "dust_escrow_floor_flop": dust_floor,
             "escrow_cap_gn_at_0_5_flop": round(0.5 / ref_price_per_gn) if ref_price_per_gn > 0 else 25_000_000,
-            "cli_version": "0.12.1",
+            "cli_version": cli_tested_version,
+            "cli_command_tested_version": cli_tested_version,
             "sdk_preopen_fee_ceiling": SDK_PREOPEN_FEE_CEILING,
             "runtime_fee_cap": RUNTIME_FEE_MULTIPLIER_CAP,
             "registry_models": registry_catalog,
@@ -2347,6 +3203,11 @@ def collect_snapshot(
         "directories": directory_reports,
         "network": {
             "finalized_block": finalized_block,
+            "finalized_hash": finalized_hash,
+            "finalized_head_trusted": finalized_head_trusted,
+            "finalized_head_regressed": finalized_head_regressed,
+            "finalized_head_error": finalized_head_error,
+            "runtime": runtime_info,
             "flopscan": flopscan_summary,
             "faucet": faucet_summary,
             "summary": {
@@ -2357,6 +3218,8 @@ def collect_snapshot(
                 "probed_direct_miners": probed_count,
                 "verified_ready_miners": verified_count,
                 "crypto_verified_miners": crypto_verified_count,
+                "route_eligible_miners": route_eligible_count,
+                "identity_mismatch_miners": identity_mismatch_count,
                 "escrow_known_verified_miners": escrow_known_verified,
                 "starter_safe_verified_miners": starter_ready_count,
                 "active_offer_verified_miners": active_offer_ready_count,
@@ -2374,11 +3237,24 @@ def collect_snapshot(
         "roi_constants": build_roi_model_constants(),
         "anti_scam": seed_cfg.get("anti_scam", {}),
     }
+    raw_bytes = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    snapshot["snapshot_id"] = compute_snapshot_id(generated_at, raw_bytes)
+    return snapshot
+
+
+def _load_state_file(path: Path | None) -> dict[str, Any]:
+    if not path or not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Collect live Flop Network telemetry, cryptographically verify /session/info-proof & /session/offer, and emit snapshot + routes + health feeds."
+        description="Collect live Flop Network telemetry, cryptographically verify /session/info-proof & /session/offer, and emit snapshot + routes + health + upstream + manifest feeds."
     )
     default_root = Path(__file__).resolve().parent.parent
     parser.add_argument(
@@ -2386,6 +3262,18 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=default_root / "data" / "seed_miners.json",
         help="Path to seed_miners.json registry",
+    )
+    parser.add_argument(
+        "--policy",
+        type=Path,
+        default=default_root / "data" / "policy.json",
+        help="Path to human-reviewed policy.json governance file",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=None,
+        help="Optional persistent collector state file (anti-regression finalized_block + ETag cache)",
     )
     parser.add_argument(
         "--output",
@@ -2438,10 +3326,33 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip Node @flop-labs/sdk sr25519 signature verification (marks miners format_only)",
     )
+    parser.add_argument(
+        "--skip-upstream",
+        action="store_true",
+        help="Skip official GitHub releases / npm / whitelisted issues radar fetch",
+    )
+    parser.add_argument(
+        "--force-upstream",
+        action="store_true",
+        help="Bypass 30-min TTL cache and revalidate upstream radar immediately",
+    )
+    parser.add_argument(
+        "--allow-proxy-fake-ip",
+        action="store_true",
+        help="Local dev only: permit RFC 2544 198.18.0.0/15 TUN proxy Fake-IPs while keeping all private/loopback/metadata IPs blocked",
+    )
     args = parser.parse_args(argv)
+
+    global _ALLOW_PROXY_FAKE_IP
+    _ALLOW_PROXY_FAKE_IP = bool(args.allow_proxy_fake_ip)
+
+    policy = load_policy(args.policy)
+    state = _load_state_file(args.state_file)
 
     snapshot = collect_snapshot(
         args.seed,
+        policy_path=args.policy,
+        state=state,
         max_probes=max(1, args.max_probes),
         probe_workers=max(1, args.probe_workers),
         probe_timeout=max(1.0, args.probe_timeout),
@@ -2451,32 +3362,66 @@ def main(argv: list[str] | None = None) -> int:
         skip_crypto_verify=args.skip_crypto_verify,
     )
 
+    upstream: dict[str, Any] | None = None
+    if not args.skip_upstream:
+        upstream = collect_upstream_radar(
+            policy,
+            state=state,
+            force_refresh=args.force_upstream,
+        )
+
     serialized = json.dumps(snapshot, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     routes_json = json.dumps(build_routes_feed(snapshot), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     health_json = json.dumps(build_health_feed(snapshot), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    manifest = build_manifest(
+        snapshot,
+        snapshot_id=str(snapshot.get("snapshot_id") or ""),
+        policy=policy,
+        upstream=upstream,
+        versioned_paths=False,
+    )
+    manifest_json = json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    upstream_json = (
+        json.dumps(upstream, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        if upstream is not None
+        else None
+    )
 
     _atomic_write_text(args.output, serialized)
     _atomic_write_text(args.output.parent / "routes.json", routes_json)
     _atomic_write_text(args.output.parent / "health.json", health_json)
+    if upstream_json is not None:
+        _atomic_write_text(args.output.parent / "upstream.json", upstream_json)
+    _atomic_write_text(args.output.parent / "manifest.json", manifest_json)
 
     if args.copy_to and str(args.copy_to) != "":
         _atomic_write_text(args.copy_to, serialized)
         _atomic_write_text(args.copy_to.parent / "routes.json", routes_json)
         _atomic_write_text(args.copy_to.parent / "health.json", health_json)
+        if upstream_json is not None:
+            _atomic_write_text(args.copy_to.parent / "upstream.json", upstream_json)
+        _atomic_write_text(args.copy_to.parent / "manifest.json", manifest_json)
+
+    if args.state_file is not None:
+        _atomic_write_text(
+            args.state_file,
+            json.dumps(state, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        )
 
     summary = snapshot["network"]["summary"]
     gas = snapshot.get("gas_radar") or {}
     broker = snapshot.get("source_health", {}).get("public_broker") or {}
     faucet = snapshot["network"]["faucet"] or {}
+    rt = snapshot["network"].get("runtime") or {}
     print(
-        f"[FlopPulse v{COLLECTOR_VERSION}] Snapshot written to {args.output} "
-        f"| block={snapshot['network'].get('finalized_block')} "
+        f"[FlopPulse v{COLLECTOR_VERSION}] Snapshot {snapshot.get('snapshot_id')} -> {args.output} "
+        f"| block={snapshot['network'].get('finalized_block')} (trusted={snapshot['network'].get('finalized_head_trusted')}, spec={rt.get('spec_version')}/{rt.get('compatibility')}) "
         f"| crypto={snapshot['collector'].get('crypto_verification')} "
         f"| gas_mult={gas.get('next_fee_multiplier')} ({gas.get('tier')}, ceiling={gas.get('sdk_preopen_ceiling')}x) "
         f"| broker={broker.get('status')} "
         f"| models={summary['gateway_models_count']} gw ({len(snapshot['models'])} total) "
-        f"| miners={summary['crypto_verified_miners']}/{summary['verified_ready_miners']}/{summary['probed_direct_miners']} crypto/verified/probed "
-        f"(live_offer={summary['live_offer_available_miners']}, "
+        f"| miners={summary['route_eligible_miners']} eligible / {summary['crypto_verified_miners']} crypto / {summary['probed_direct_miners']} probed "
+        f"(mismatch={summary['identity_mismatch_miners']}, "
         f"full={summary['live_offer_full_miners']}, "
         f"429={summary['live_offer_rate_limited_miners']}, "
         f"503_maint={summary['live_offer_service_unavailable_miners']}, "

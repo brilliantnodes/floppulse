@@ -1,9 +1,12 @@
-/* FlopPulse v0.3 Frontend Engine — Vanilla JS (Zero Dependencies, XSS-Safe) */
+/* FlopPulse v0.3.2 Frontend Engine — Vanilla JS (Zero Dependencies, XSS-Safe, R2 Auto-Poll) */
 "use strict";
 
 const GATEWAY_MODELS_URL = "https://gateway.testnet.flop.network/v1/models";
 const FAUCET_LIMITS_URL = "https://faucet.flop.network/limits";
 const DUST_ESCROW_FLOOR_FLOP = 0.05;
+const DEFAULT_OFFER_STALE_SECONDS = 480;
+const DEFAULT_POLL_SECONDS = 60;
+const APPROX_BLOCK_SECONDS = 2;
 
 const MODEL_GN_FALLBACK = {
   "qwen/qwen3-32b-fp8": 66,
@@ -28,27 +31,28 @@ const I18N = {
     scamBannerText:
       "无主网 $FLOP 代币、无官方 Discord/TG/Reddit；严防 Solana 假币 HwCG1Jr...pump / NyHj4o7...pump，并严禁向任何第三方派单/代理钓鱼站提交矿工私钥！",
     scamCheckBtn: "核验域名 / 合约",
-    brandSub: "FLOP Testnet v0.3 实时 Offer 路由与 12/9 算力观测",
+    brandSub: "FLOP Testnet v0.3.2 实时 Offer 路由与官方变更雷达",
     navGas: "Gas 冲击雷达",
     navRouter: "实时 Offer 路由",
     navCrowding: "模型权重雷达",
     navRoi: "12/9 模拟 & ROI",
+    navUpstream: "官方动态",
     navSecurity: "防骗与数据源",
-    btnLiveRefresh: "实时拉取网关",
+    btnLiveRefresh: "实时刷新",
     heroTitle: "FLOP Testnet 实时 Offer 报价路由与 12/9 算力效率指挥台",
     heroLead:
-      "v0.3 在 POST /session/info-proof 验签基础上并发探查实时 POST /session/offer 报价与满载状态，接入 FLOPScan 权威链上模型 G_n 与显存门槛，内置 12/9 新规 min(escrow, G_n×price) 模拟器及 runtime 1014047 Gas 雷达。",
+      "v0.3.2 升级同块终局 RPC 锚定、严格 sr25519 跨工件身份一致校验、Cloudflare R2 独立数据面 60s 自动轮询与官方版本/议题变更雷达；未通过全链路校验或已过期的节点一律禁发支付命令。",
     snapshotTimeLabel: "快照时间 (UTC):",
     genesisLabel: "创世哈希:",
-    kpiBlock: "最新区块 / 终结性",
-    kpiVerified: "验签就绪 & 实时 Offer",
+    kpiBlock: "终局区块 / Runtime",
+    kpiVerified: "可路由 Offer / 验签",
     kpiSupplyDemand: "全网矿工 vs 活跃 Agent",
     kpiFaucet: "24h 水龙头消耗率",
     kpiSponsor: "矿工自动赞助队列",
     kpiWindow: "Voucher 计分窗口",
     kpiWindowSub: "到期 2027-02-28 06:51 UTC",
     gasMultLabel: "链上 nextFeeMultiplier",
-    gasFloatLabel: "1014047 矿工浮存红线",
+    gasFloatLabel: "Runtime 矿工浮存红线",
     gasFloatSub: "预检 withdraw_fee 防 1010 断流（实扣封顶 0.012 FLOP）",
     gasWindowLabel: "Agent 交易窗口 / 预估 Gas",
     brokerLabel: "免费公共 Broker 健康",
@@ -56,7 +60,7 @@ const I18N = {
       "免费 Broker 调用得 0 Agent Voucher；keygen 近期见 #2976 (client_address_unknown)",
     routerHeading: "1. 聚合矿工验签 & 实时 /session/offer 报价路由",
     routerDesc:
-      "聚合 #1884 全部社区目录，对验签节点并发探查实时 POST /session/offer 报价、503 满载状态与粉尘陷阱（<0.05 FLOP），并按 12/9 新规计算 G_n/FLOP 性价比与 60s 安全输出上限。",
+      "聚合 #1884 全部社区目录，强制执行 sr25519 验签 + info-proof/offer 跨工件身份一致校验 + 终局块过期检查；拒绝为身份不匹配、503 满载、粉尘或陈旧节点生成支付命令。",
     searchPlaceholder: "搜索域名 / 矿工 SS58 / 运营商…",
     optAllModels: "全部模型 (All Models)",
     optAllSources: "全部目录来源",
@@ -66,14 +70,14 @@ const I18N = {
     sortLatencyAsc: "排序: 探活延迟最低",
     sortSettledDesc: "排序: 24h 成交最多",
     chipVerified: "仅看验签就绪",
-    chipOffer: "Live Offer (--via offer)",
+    chipOffer: "可路由 Live Offer",
     chipStarter: "低押金 (0.05–1.0 FLOP)",
     chipHideFull: "隐藏 503 满载",
     chipSettled: "有 24h 链上成交",
-    cmdBuilderTitle: "CLI 生成器 (@flop-labs/cli@0.12.0 · RT 1014047):",
+    cmdBuilderTitle: "CLI 生成器 (仅对 route_eligible 节点签发 --via offer):",
     cmdNewWallet: "新钱包破冰 (--new-wallet)",
     cmdMaxFlop: "自定义 --max-flop (留空按实时报价):",
-    d0403Hint: "0.12.0 提示：Testnet --via offer 需配合 --indexer <URL>；命令已注入 60s 安全 --max-tokens",
+    d0403Hint: "安全门控：仅通过 sr25519 + 跨工件身份一致 + 未过期校验的节点允许复制 CLI；超 8 分钟报价自动降级防误付",
     thScore: "健康分",
     thEndpoint: "矿工端点 & 来源",
     thModel: "验签模型 & 安全上限",
@@ -82,7 +86,7 @@ const I18N = {
     thOnchain: "24h 完成率 / 成交",
     thAction: "直连命令",
     routerFootnote:
-      "提示：v0.3 采集器先以 64 位随机挑战调用 POST /session/info-proof 验签，再对全部在线节点并发探测 POST /session/offer 实时报价与空位。@flop-labs/cli@0.12.0 在 Testnet 无默认 offer indexer，直接运行 --via offer 需传入 --indexer（而 --via auto 无 indexer 时会静默降级 forceOpen 锁仓）。严禁路由至自控矿工（miner != agent）。",
+      "安全边界：v0.3.2 仅对同时满足「同块终局 RPC 可信 + sr25519 验签通过 + info-proof/offer 身份完全一致 + 报价未过期且非粉尘」的节点开放 --via offer 命令；不做链上 MinerRegistry 注册表校验，不签发 --via auto 降级命令。严禁路由至自控矿工（miner != agent）。",
     crowdingHeading: "2. 全网模型拥挤度、显存门槛与 12/9 算力权重雷达",
     crowdingDesc:
       "融合 gateway.testnet.flop.network/v1/models（支持浏览器直连 CORS *）与 FLOPScan 链上注册表 /api/models（权威 gflopsPerToken、minVramGb 与最低实时 Offer 价）。",
@@ -154,9 +158,13 @@ const I18N = {
     pvBase: "基准 (r=35%)",
     pvOpt: "乐观 (r=18%)",
     pvInsight: "二级 Voucher 错价套利启示",
-    secHeading: "4. 官方域名/假币即时核验 & 采集器健康诊断",
+    upstreamHeading: "4. 官方版本兼容性 & 关键议题变更雷达",
+    upstreamDesc:
+      "只读追踪 flop-labs/network 正式 Release、npm 最新包、链上 Runtime spec_version 与人工白名单议题状态；外部信息绝不自动改写本地策略或路由安全规则。",
+    trackedIssuesTitle: "白名单追踪的官方核心议题（仅读取状态与更新时间，标题由本地 policy.json 人工审定）",
+    secHeading: "5. 官方域名/假币即时核验 & 采集器健康诊断",
     secDesc:
-      "对照 flop.finance/official/ 核验任何链接或代币地址；透明展示全部上游端点、FLOPScan 模型表与实时 /session/offer 探活覆盖诊断。",
+      "对照 flop.finance/official/ 核验任何链接或代币地址；透明展示全部上游端点、FLOPScan 模型表、R2 数据面状态与实时 /session/offer 探活覆盖诊断。",
     verifyTitle: "粘贴任意域名、URL 或代币合约即时验真",
     verifyPlaceholder: "例如: flop.finance 或 HwCG1Jr6RbAVsKX1qTaH6JtFYGeE6zaLd13W44YGpump",
     btnVerify: "核验",
@@ -167,34 +175,35 @@ const I18N = {
     knownScamsTitle: "已知高危非官方 Solana 假 $FLOP 合约",
     diagTitle: "上游数据源与社区目录实时采集状态",
     footerTag:
-      "非官方社区开源工具，无任何私募/代币/资金托管；全部数据源自公开 Testnet API、FLOPScan 与 GitHub #1884 社区目录。",
+      "非官方社区开源工具，无任何私募/代币/资金托管；全部数据源自公开 Testnet API、FLOPScan 与 GitHub #1884 社区目录（未做链上 MinerRegistry 注册表校验，仅做 sr25519 自签身份与跨工件一致性核验）。",
   },
   en: {
     scamTag: "ANTI-SCAM",
     scamBannerText:
       "NO mainnet $FLOP token & NO official Discord/TG/Reddit. Beware fake Solana tokens HwCG1Jr...pump / NyHj4o7...pump AND third-party order-referral/proxy phishing sites asking miners for private keys!",
     scamCheckBtn: "Verify Domain / Token",
-    brandSub: "FLOP Testnet v0.3 Live Offer Router & Dec 9 Compute Telemetry",
+    brandSub: "FLOP Testnet v0.3.2 Live Offer Router & Official Change Radar",
     navGas: "Gas Radar",
     navRouter: "Live Offer Router",
     navCrowding: "Model Weights",
     navRoi: "Dec 9 Sim & ROI",
+    navUpstream: "Official Updates",
     navSecurity: "Security & Sources",
-    btnLiveRefresh: "Live Gateway Sync",
+    btnLiveRefresh: "Refresh Live",
     heroTitle: "FLOP Testnet Live Offer Router & Dec 9 Compute Efficiency Desk",
     heroLead:
-      "v0.3 probes both POST /session/info-proof and live POST /session/offer quotes/capacity across #1884 directories, syncs authoritative FLOPScan model G_n & VRAM, simulates Dec 9 Vouchers = min(escrow, G_n×price), and monitors runtime 1014047 Gas.",
+      "v0.3.2 enforces same-block finalized RPC pinning, strict sr25519 cross-artifact identity binding, Cloudflare R2 live feeds with 60s auto-polling, and a read-only official release/issue radar. Payment commands are blocked on any unverified, mismatched, full, or stale node.",
     snapshotTimeLabel: "Snapshot (UTC):",
     genesisLabel: "Genesis Hash:",
-    kpiBlock: "Latest Block / Finality",
-    kpiVerified: "Verified & Live Offers",
+    kpiBlock: "Finalized Block / Runtime",
+    kpiVerified: "Route-Eligible / Verified",
     kpiSupplyDemand: "Miners vs Active Agents",
     kpiFaucet: "24h Faucet Utilization",
     kpiSponsor: "Miner Sponsor Queue",
     kpiWindow: "Voucher Window",
     kpiWindowSub: "Expires 2027-02-28 06:51 UTC",
     gasMultLabel: "Live nextFeeMultiplier",
-    gasFloatLabel: "1014047 Miner Float Red Line",
+    gasFloatLabel: "Runtime Miner Float Red Line",
     gasFloatSub: "Pre-dispatch withdraw_fee guard vs 1010 (post-dispatch cap 0.012 FLOP)",
     gasWindowLabel: "Agent Session Window / Est. Gas",
     brokerLabel: "Free Public Broker Health",
@@ -202,7 +211,7 @@ const I18N = {
       "Free broker calls earn 0 Agent Vouchers; keygen has hit #2976 (client_address_unknown)",
     routerHeading: "1. Aggregated Miner Proof & Live /session/offer Router",
     routerDesc:
-      "Unifies #1884 directories, probes live POST /session/offer quotes, flags 503 FULL capacity & <0.05 FLOP dust traps, and ranks nodes by Dec 9 G_n/FLOP efficiency and 60s-safe token caps.",
+      "Unifies #1884 directories with strict sr25519 verification, cross-artifact proof/offer identity checks, and finalized-block expiry checks. Refuses payment commands for mismatched, full, dust, or stale nodes.",
     searchPlaceholder: "Search endpoint / SS58 / operator…",
     optAllModels: "All Models",
     optAllSources: "All Directories",
@@ -212,14 +221,14 @@ const I18N = {
     sortLatencyAsc: "Sort: Lowest Latency",
     sortSettledDesc: "Sort: Most 24h Settled",
     chipVerified: "Verified Ready Only",
-    chipOffer: "Live Offer (--via offer)",
+    chipOffer: "Route-Eligible Offers",
     chipStarter: "Low Escrow (0.05–1.0 FLOP)",
     chipHideFull: "Hide 503 FULL",
     chipSettled: "Has 24h Settlements",
-    cmdBuilderTitle: "CLI Builder (@flop-labs/cli@0.12.0 · RT 1014047):",
+    cmdBuilderTitle: "CLI Builder (strict --via offer on route_eligible nodes only):",
     cmdNewWallet: "Starter Bootstrap (--new-wallet)",
     cmdMaxFlop: "Custom --max-flop (blank = live quote):",
-    d0403Hint: "0.12.0 Note: Testnet --via offer requires --indexer <URL>; 60s-safe --max-tokens included",
+    d0403Hint: "Safety gate: Copy CLI is enabled ONLY for sr25519 + cross-artifact matched + unexpired offers; quotes >8m auto-degrade to STALE",
     thScore: "Score",
     thEndpoint: "Endpoint & Sources",
     thModel: "Verified Model & Cap",
@@ -228,7 +237,7 @@ const I18N = {
     thOnchain: "24h Done / Settled",
     thAction: "Direct CLI",
     routerFootnote:
-      "Note: v0.3 verifies POST /session/info-proof with a fresh 64-hex challenge, then probes live POST /session/offer quotes & capacity on every verified node. In @flop-labs/cli@0.12.0, Testnet has no default offer indexer so --via offer requires --indexer (while --via auto silently falls back to forceOpen). Never self-deal (miner != agent).",
+      "Safety boundary: v0.3.2 emits --via offer commands ONLY when finalized RPC is trusted, sr25519 signatures pass, info-proof & offer identities match identically, and the quote is unexpired & above dust floor. Never emits --via auto. Note: registry_verified=false (self-signed sr25519 identity, not on-chain MinerRegistry). Never self-deal (miner != agent).",
     crowdingHeading: "2. Model Crowding, VRAM Floors & Dec 9 Compute Weight Radar",
     crowdingDesc:
       "Combines gateway.testnet.flop.network/v1/models (browser CORS *) with authoritative FLOPScan /api/models (gflopsPerToken, minVramGb & lowest live offer escrow).",
@@ -300,9 +309,13 @@ const I18N = {
     pvBase: "Base (r=35%)",
     pvOpt: "Optimistic (r=18%)",
     pvInsight: "Secondary Voucher Pricing Takeaway",
-    secHeading: "4. Official Domain / Scam Verifier & Collector Diagnostics",
+    upstreamHeading: "4. Official Version Compatibility & Tracked Issue Radar",
+    upstreamDesc:
+      "Read-only monitor of flop-labs/network releases, npm latest packages, live chain Runtime spec_version, and human-whitelisted issues. External feeds NEVER overwrite local policy.json or routing safety gates.",
+    trackedIssuesTitle: "Whitelisted Official Issues (live state & updated_at only; titles curated locally in policy.json)",
+    secHeading: "5. Official Domain / Scam Verifier & Collector Diagnostics",
     secDesc:
-      "Check any URL, domain, or contract against flop.finance/official/ and inspect live status across FLOPScan, community directories, and /session/offer probes.",
+      "Check any URL, domain, or contract against flop.finance/official/ and inspect live status across FLOPScan, R2 data plane, community directories, and /session/offer probes.",
     verifyTitle: "Paste any URL, domain, or token address to verify",
     verifyPlaceholder: "e.g., flop.finance or HwCG1Jr6RbAVsKX1qTaH6JtFYGeE6zaLd13W44YGpump",
     btnVerify: "Check",
@@ -313,14 +326,22 @@ const I18N = {
     knownScamsTitle: "Known Unofficial Solana Fake $FLOP Contracts",
     diagTitle: "Upstream Sources & Community Directory Collector Status",
     footerTag:
-      "Unofficial open-source community tool. No token, no fundraising, no custody. Grounded in public Testnet APIs, FLOPScan & GitHub #1884.",
+      "Unofficial open-source community tool. No token, no fundraising, no custody. Grounded in public Testnet APIs, FLOPScan & GitHub #1884 (sr25519 self-signed identity & cross-artifact consistency verified; registry_verified=false).",
   },
 };
 
 const state = {
   lang: localStorage.getItem("floppulse_lang") || "zh",
   theme: localStorage.getItem("floppulse_theme") || "light",
+  policy: null,
+  manifest: null,
   snapshot: null,
+  upstream: null,
+  dataSource: "local",
+  dataBaseUrl: "./data",
+  snapshotId: null,
+  upstreamCheckedAt: null,
+  lastPollMs: 0,
   modelsLiveOverride: null,
   faucetLiveOverride: null,
   expandedRow: null,
@@ -446,36 +467,104 @@ function applyLanguage() {
   }
 }
 
-/* ---------- Snapshot Freshness Badge ---------- */
+/* ---------- Snapshot Freshness, Offer Staleness & Data Plane Helpers ---------- */
+function getOfferStaleAfterSeconds() {
+  return (
+    Number(state.manifest?.offer_stale_after_seconds) ||
+    Number(state.policy?.routing_safety?.offer_stale_after_seconds) ||
+    Number(state.snapshot?.policy_meta?.offer_stale_after_seconds) ||
+    DEFAULT_OFFER_STALE_SECONDS
+  );
+}
+
+function getSnapshotAgeSeconds() {
+  const parsed = Date.parse(state.snapshot?.generated_at_utc || "");
+  if (!Number.isFinite(parsed)) return Infinity;
+  return Math.max(0, (Date.now() - parsed) / 1000);
+}
+
+function isOfferStaleNow(miner) {
+  const ageSec = getSnapshotAgeSeconds();
+  if (!Number.isFinite(ageSec) || ageSec > getOfferStaleAfterSeconds()) {
+    return true;
+  }
+  const finBlock = Number(state.snapshot?.network?.finalized_block);
+  const expiryBlock = Number(miner?.offer_probe?.expiry_block);
+  if (Number.isFinite(finBlock) && finBlock > 0 && Number.isFinite(expiryBlock) && expiryBlock > 0) {
+    const estCurrentBlock = finBlock + Math.floor(ageSec / APPROX_BLOCK_SECONDS);
+    if (estCurrentBlock >= expiryBlock) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isMinerRouteEligibleNow(miner) {
+  if (!miner || !state.snapshot) return false;
+  if (state.snapshot.network?.finalized_head_trusted === false) return false;
+  if (miner.route_eligible !== true) return false;
+  if (isOfferStaleNow(miner)) return false;
+  return true;
+}
+
+function renderDataSourceBadge() {
+  const badge = document.getElementById("meta-data-source-badge");
+  if (!badge) return;
+  const pollSec = Number(state.policy?.data_plane?.manifest_poll_seconds) || DEFAULT_POLL_SECONDS;
+  if (state.dataSource === "r2") {
+    badge.className = "badge badge-cobalt";
+    badge.textContent =
+      state.lang === "zh" ? `R2 实时面 · ${pollSec}s 轮询` : `R2 LIVE · ${pollSec}s poll`;
+  } else {
+    badge.className = "badge badge-amber";
+    badge.textContent = state.lang === "zh" ? "本地回退快照" : "LOCAL FALLBACK";
+  }
+  const modeBadge = document.getElementById("collector-mode-badge");
+  if (modeBadge) {
+    const ver = state.snapshot?.collector?.version || "0.3.2";
+    modeBadge.textContent =
+      state.dataSource === "r2"
+        ? `R2 Live Collector · v${ver}`
+        : `Local Fallback Snapshot · v${ver}`;
+  }
+}
+
 function renderFreshnessBadge() {
   const snap = state.snapshot;
   const badge = document.getElementById("meta-freshness-badge");
   if (!snap || !badge) return;
-  const parsed = Date.parse(snap.generated_at_utc || "");
-  if (!Number.isFinite(parsed)) {
+  const ageSec = getSnapshotAgeSeconds();
+  if (!Number.isFinite(ageSec)) {
     badge.className = "badge badge-neutral freshness-badge";
     badge.textContent = "--";
     return;
   }
-  const ageMin = Math.max(0, Math.round((Date.now() - parsed) / 60000));
+  const ageMin = Math.max(0, Math.round(ageSec / 60));
   const ageLabel =
     ageMin < 60
       ? `${ageMin}m`
       : ageMin < 1440
       ? `${(ageMin / 60).toFixed(1)}h`
       : `${(ageMin / 1440).toFixed(1)}d`;
+  const staleSec = getOfferStaleAfterSeconds();
 
-  if (ageMin <= 30) {
+  if (snap.network?.finalized_head_trusted === false) {
+    badge.className = "badge badge-crimson freshness-badge";
+    badge.textContent =
+      state.lang === "zh" ? `终局头异常 · 已暂停路由` : `HEAD UNTRUSTED · ROUTING PAUSED`;
+  } else if (ageSec <= staleSec) {
     badge.className = "badge badge-emerald freshness-badge";
     badge.textContent = state.lang === "zh" ? `新鲜 · ${ageLabel} 前` : `FRESH · ${ageLabel} ago`;
-  } else if (ageMin <= 120) {
+  } else if (ageMin <= 30) {
     badge.className = "badge badge-amber freshness-badge";
-    badge.textContent = state.lang === "zh" ? `偏旧 · ${ageLabel} 前` : `AGED · ${ageLabel} ago`;
+    badge.textContent =
+      state.lang === "zh" ? `报价陈旧 · ${ageLabel} 前 (待复检)` : `OFFER STALE · ${ageLabel} ago`;
   } else {
     badge.className = "badge badge-crimson freshness-badge";
     badge.textContent =
-      state.lang === "zh" ? `快照陈旧 · ${ageLabel} 前 (点此拉取网关)` : `STALE · ${ageLabel} ago (Sync Live)`;
+      state.lang === "zh" ? `快照陈旧 · ${ageLabel} 前 (点此刷新)` : `STALE · ${ageLabel} ago (Refresh)`;
   }
+  renderDataSourceBadge();
 }
 
 /* ---------- KPI & Header Render ---------- */
@@ -494,36 +583,40 @@ function renderKpis() {
     document.getElementById("meta-genesis").textContent = gen.slice(0, 10) + "…" + gen.slice(-6);
   }
 
-  // Block & Finality (fallback to RPC finalized_block if FLOPScan stats returns 503)
+  // Block & Finality (strictly prefer pinned RPC finalized_block; never confuse with FLOPScan latest)
   const rpcFinBlock = snap.network?.finalized_block;
-  if (scan && scan.latest_block) {
-    document.getElementById("kpi-block").textContent = "#" + fmtInt(scan.latest_block);
-    const lag = scan.finality_lag_blocks != null ? scan.finality_lag_blocks + "b lag" : "";
-    const tps = scan.tps != null ? scan.tps.toFixed(2) + " TPS" : "";
-    document.getElementById("kpi-block-sub").textContent = [tps, lag, scan.consensus_state || ""]
+  const headTrusted = snap.network?.finalized_head_trusted !== false;
+  const rt = snap.network?.runtime || {};
+  const specVer = rt.spec_version != null ? `RT ${rt.spec_version}` : "";
+  if (rpcFinBlock) {
+    document.getElementById("kpi-block").textContent = "#" + fmtInt(rpcFinBlock);
+    const tps = scan && scan.tps != null ? scan.tps.toFixed(2) + " TPS" : "";
+    const trustTxt = headTrusted
+      ? state.lang === "zh"
+        ? "RPC Finalized"
+        : "RPC Finalized"
+      : state.lang === "zh"
+      ? "⚠ 终局头不可信"
+      : "⚠ Head Untrusted";
+    document.getElementById("kpi-block-sub").textContent = [trustTxt, specVer, tps]
       .filter(Boolean)
       .join(" · ");
-  } else if (rpcFinBlock) {
-    document.getElementById("kpi-block").textContent = "#" + fmtInt(rpcFinBlock);
-    document.getElementById("kpi-block-sub").textContent =
-      state.lang === "zh" ? "RPC Finalized · FLOPScan 503" : "RPC Finalized · FLOPScan 503";
   } else {
-    document.getElementById("kpi-block").textContent = "503 Era-T";
+    document.getElementById("kpi-block").textContent = "RPC ERR";
     document.getElementById("kpi-block-sub").textContent =
-      state.lang === "zh" ? "FLOPScan 间歇降级" : "FLOPScan degraded";
+      state.lang === "zh" ? "终局头缺失 · 已暂停支付路由" : "Finalized head missing · routing paused";
   }
 
-  // Verified Miners & Live Offers
+  // Route-Eligible & Verified Miners
   const verified = summary.verified_ready_miners ?? 0;
-  const cryptoOk = summary.crypto_verified_miners ?? 0;
-  const liveOffer = summary.live_offer_available_miners ?? summary.active_offer_verified_miners ?? 0;
+  const eligible = (snap.miners || []).filter((m) => isMinerRouteEligibleNow(m)).length;
+  const mismatchCnt = summary.identity_mismatch_miners ?? 0;
   const fullCnt = summary.live_offer_full_miners ?? 0;
-  const rlCnt = summary.live_offer_rate_limited_miners ?? 0;
-  document.getElementById("kpi-verified").textContent = `${fmtInt(verified)} (${fmtInt(liveOffer)} offer)`;
+  document.getElementById("kpi-verified").textContent = `${fmtInt(eligible)} / ${fmtInt(verified)}`;
   document.getElementById("kpi-verified-sub").textContent =
     state.lang === "zh"
-      ? `sr25519 验签: ${fmtInt(cryptoOk)} · 503 满载: ${fmtInt(fullCnt)}${rlCnt ? ` · 429 限流: ${fmtInt(rlCnt)}` : ""}`
-      : `sr25519: ${fmtInt(cryptoOk)} · 503 FULL: ${fmtInt(fullCnt)}${rlCnt ? ` · 429: ${fmtInt(rlCnt)}` : ""}`;
+      ? `可路由 Offer: ${fmtInt(eligible)} · 身份拒检: ${fmtInt(mismatchCnt)} · 503 满载: ${fmtInt(fullCnt)}`
+      : `Eligible: ${fmtInt(eligible)} · Mismatch: ${fmtInt(mismatchCnt)} · 503 FULL: ${fmtInt(fullCnt)}`;
 
   // Supply vs Demand
   if (scan && scan.registered_miners != null) {
@@ -537,7 +630,12 @@ function renderKpis() {
     const hm = document.getElementById("hint-live-miners");
     if (hm) hm.textContent = `Live FLOPScan: ${fmtInt(scan.registered_miners)}`;
     const ha = document.getElementById("hint-live-agents");
-    if (ha) ha.textContent = `Live FLOPScan: ${fmtInt(scan.active_agents)}`;
+    if (ha) {
+      const equiv = faucet?.max_equivalent_full_agents_24h;
+      ha.textContent = equiv
+        ? `FLOPScan raw: ${fmtInt(scan.active_agents)} · 24h eq: ~${fmtInt(equiv)}`
+        : `FLOPScan raw: ${fmtInt(scan.active_agents)} (not equal-split)`;
+    }
   } else if (faucet && faucet.miner_sponsor_active != null) {
     document.getElementById("kpi-supply-demand").textContent = `${fmtInt(faucet.miner_sponsor_active)} / --`;
     document.getElementById("kpi-supply-demand-sub").textContent = "FLOPScan unavailable (sponsor active shown)";
@@ -716,6 +814,7 @@ function populateRouterFilters() {
 }
 
 function buildDynamicCli(miner) {
+  if (!isMinerRouteEligibleNow(miner)) return null;
   if (!miner.miner || !miner.endpoint || !miner.model) return null;
   const starter = document.getElementById("cmd-starter-mode").checked;
   const customRaw = document.getElementById("cmd-max-flop").value.trim();
@@ -724,28 +823,19 @@ function buildDynamicCli(miner) {
     miner.dust_quote_warning || (miner.min_escrow_flop != null && miner.min_escrow_flop < DUST_ESCROW_FLOOR_FLOP)
       ? null
       : miner.min_escrow_flop;
+  if (rawEscrow == null) return null;
 
   let maxFlop;
-  if (customVal && Number.isFinite(customVal) && customVal > 0) {
+  if (customVal && Number.isFinite(customVal) && customVal >= DUST_ESCROW_FLOOR_FLOP) {
     maxFlop = customVal;
   } else if (starter) {
-    if (rawEscrow == null) {
-      maxFlop = 0.9;
-    } else if (rawEscrow <= 1.0) {
-      maxFlop = Math.max(0.5, rawEscrow);
-    } else {
-      maxFlop = rawEscrow;
-    }
+    maxFlop = rawEscrow <= 1.0 ? Math.max(0.5, rawEscrow) : rawEscrow;
   } else {
-    maxFlop = rawEscrow != null ? Math.max(DUST_ESCROW_FLOOR_FLOP, rawEscrow) : 0.9;
+    maxFlop = Math.max(DUST_ESCROW_FLOOR_FLOP, rawEscrow);
   }
   const mfStr = Number(maxFlop.toFixed(2)).toString();
-  const hasOffer = Boolean(miner.has_active_offer);
-  const isVerified = !miner.probe || Boolean(miner.probe.verified);
-  const viaMode = hasOffer && isVerified ? "offer" : "auto";
   const rawDur = Number(miner.max_duration_seconds);
-  const maxDuration =
-    hasOffer && Number.isFinite(rawDur) && rawDur > 0 && rawDur <= 600 ? Math.round(rawDur) : 1200;
+  const maxDuration = Number.isFinite(rawDur) && rawDur > 0 && rawDur <= 600 ? Math.round(rawDur) : 1200;
   const recTokens = Number(miner.recommended_max_tokens) || 384;
   const walletFlag = starter ? " --new-wallet" : "";
   return (
@@ -756,7 +846,7 @@ function buildDynamicCli(miner) {
     `--max-flop ${mfStr} ` +
     `--max-tokens ${recTokens} ` +
     `--max-duration ${maxDuration} ` +
-    `--via ${viaMode} ` +
+    `--via offer ` +
     `--prompt "Summarize Proof of Inference in two concise sentences."`
   );
 }
@@ -765,7 +855,10 @@ function sortMinersList(list, sortKey) {
   const copy = list.slice();
   const numOrInf = (v, fallback) => (v != null && Number.isFinite(Number(v)) ? Number(v) : fallback);
   copy.sort((a, b) => {
-    // Always keep verified miners above unverified unless explicitly mixed
+    const aeElig = isMinerRouteEligibleNow(a) ? 0 : 1;
+    const beElig = isMinerRouteEligibleNow(b) ? 0 : 1;
+    if (aeElig !== beElig) return aeElig - beElig;
+
     const av = a.probe?.verified ? 0 : 1;
     const bv = b.probe?.verified ? 0 : 1;
     if (av !== bv) return av - bv;
@@ -816,8 +909,8 @@ function renderMinersTable() {
   document.getElementById("chip-settled").classList.toggle("active", settledOnly);
 
   const basePool = (snap.miners || []).filter((m) => !verifiedOnly || m.probe?.verified);
-  const offerCount = basePool.filter((m) => m.has_active_offer === true).length;
-  const starterCount = basePool.filter((m) => m.starter_safe === true).length;
+  const offerCount = basePool.filter((m) => isMinerRouteEligibleNow(m)).length;
+  const starterCount = basePool.filter((m) => m.starter_safe === true && isMinerRouteEligibleNow(m)).length;
   const fullCount = basePool.filter((m) => m.offer_probe?.status === "no_capacity").length;
   const countOfferEl = document.getElementById("count-offer");
   const countStarterEl = document.getElementById("count-starter");
@@ -828,8 +921,8 @@ function renderMinersTable() {
 
   const filteredRaw = (snap.miners || []).filter((m) => {
     if (verifiedOnly && !m.probe?.verified) return false;
-    if (offerOnly && !m.has_active_offer) return false;
-    if (starterOnly && m.starter_safe !== true) return false;
+    if (offerOnly && !isMinerRouteEligibleNow(m)) return false;
+    if (starterOnly && !(m.starter_safe === true && isMinerRouteEligibleNow(m))) return false;
     if (hideFull && m.offer_probe?.status === "no_capacity") return false;
     if (settledOnly && !(m.onchain && (m.onchain.settled_24h || 0) > 0)) return false;
     if (modelFilter !== "all" && m.model !== modelFilter) return false;
@@ -870,14 +963,18 @@ function renderMinersTable() {
     const onchain = m.onchain || null;
 
     let proofHtml;
-    if (probe.verified) {
+    if (probe.identity_mismatch || probe.miner_matches_expected === false || m.verification_tier === "identity_mismatch") {
+      proofHtml = `<span class="badge badge-crimson">IDENTITY MISMATCH</span><div class="endpoint-sub">${escapeHtml(
+        probe.error || "miner_identity_mismatch"
+      )}</div>`;
+    } else if (probe.verified) {
       const lat = probe.latency_ms != null ? `${Math.round(probe.latency_ms)}ms` : "--";
       const ver = probe.image_version ? ` · v${escapeHtml(probe.image_version)}` : "";
       const isCrypto = probe.crypto_verified === true;
       const badgeCls = isCrypto ? "badge-emerald" : "badge-amber";
       const badgeLbl = isCrypto ? `sr25519 OK ${lat}` : `FORMAT ONLY ${lat}`;
       proofHtml = `<span class="badge ${badgeCls}">${badgeLbl}</span><div class="endpoint-sub">${
-        isCrypto ? "sr25519 verified" : "sig unchecked"
+        isCrypto ? "sr25519 self-signed" : "sig unchecked"
       }${ver}</div>`;
     } else if (probe.probed) {
       proofHtml = `<span class="badge badge-crimson">FAIL</span><div class="endpoint-sub">${escapeHtml(
@@ -898,12 +995,19 @@ function renderMinersTable() {
           ? `${m.max_duration_seconds}s`
           : "";
     const subParts = [gnIdx, durTag].filter(Boolean).join(" · ");
+    const staleNow = m.route_eligible === true && isOfferStaleNow(m);
 
     if (m.dust_quote_warning || op?.status === "dust_quote") {
       escrowHtml = `<span class="badge badge-crimson">DUST TRAP (${fmtFlop(m.min_escrow_flop)} FLOP)</span>
         <div class="endpoint-sub">${
           state.lang === "zh" ? "低于 0.05 FLOP 粉尘下限" : "Below 0.05 FLOP dust floor"
         }</div>`;
+    } else if (op?.status === "identity_mismatch") {
+      escrowHtml = `<span class="badge badge-crimson">IDENTITY MISMATCH</span>
+        <div class="endpoint-sub">${escapeHtml(op.error || "cross_artifact_mismatch")}</div>`;
+    } else if (op?.status === "unverified_expiry") {
+      escrowHtml = `<span class="badge badge-crimson">HEAD UNTRUSTED</span>
+        <div class="endpoint-sub">${state.lang === "zh" ? "终局块未核验 · 禁路由" : "Expiry unverified"}</div>`;
     } else if (op?.status === "no_capacity") {
       const refPrice = m.min_escrow_flop != null ? ` · ref ${fmtFlop(m.min_escrow_flop)} FLOP` : "";
       escrowHtml = `<span class="badge badge-crimson">503 FULL (${state.lang === "zh" ? "满载" : "No Slots"})</span>
@@ -920,16 +1024,19 @@ function renderMinersTable() {
     } else if (op?.status === "invalid_signature") {
       escrowHtml = `<span class="badge badge-crimson">BAD OFFER SIG</span>
         <div class="endpoint-sub">${state.lang === "zh" ? "报价 sr25519 验签失败" : "sr25519 verify failed"}</div>`;
-    } else if (op?.status === "available") {
+    } else if (staleNow) {
+      escrowHtml = `<span class="badge badge-amber">STALE · RE-VERIFY</span>
+        <div class="endpoint-sub">${fmtFlop(m.min_escrow_flop)} FLOP · ${
+          state.lang === "zh" ? "报价超 8m/临近过期" : "quote aged/expiring"
+        }</div>`;
+    } else if (op?.status === "available" && m.route_eligible === true) {
       const cls = m.starter_safe ? "badge-emerald" : "badge-cobalt";
-      const sigTag = op.crypto_verified === true ? "sr25519 OFFER" : "LIVE OFFER";
-      escrowHtml = `<span class="badge ${cls}">${fmtFlop(m.min_escrow_flop)} FLOP · ${sigTag}</span>
-        <div class="endpoint-sub">${escapeHtml(subParts || "signed quote ok")}</div>`;
+      escrowHtml = `<span class="badge ${cls}">${fmtFlop(m.min_escrow_flop)} FLOP · ELIGIBLE</span>
+        <div class="endpoint-sub">${escapeHtml(subParts || "sr25519 cross-verified")}</div>`;
     } else if (m.min_escrow_flop != null) {
-      const cls = m.starter_safe ? "badge-emerald" : "badge-amber";
-      const label = m.starter_safe ? "Starter OK" : ">1 FLOP";
-      escrowHtml = `<span class="badge ${cls}">${fmtFlop(m.min_escrow_flop)} FLOP · ${label}</span>
-        <div class="endpoint-sub">${escapeHtml(subParts || "directory quote")}</div>`;
+      const cls = "badge-neutral";
+      escrowHtml = `<span class="badge ${cls}">${fmtFlop(m.min_escrow_flop)} FLOP · DIR ONLY</span>
+        <div class="endpoint-sub">${escapeHtml(subParts || "unverified directory quote")}</div>`;
     } else {
       escrowHtml = `<span class="badge badge-neutral">${state.lang === "zh" ? "未报价" : "Unlisted"}</span>`;
     }
@@ -961,7 +1068,7 @@ function renderMinersTable() {
       .join(" ");
 
     const epClean = escapeHtml(m.endpoint.replace(/^https:\/\//, ""));
-    const offerBadge = m.has_active_offer ? ` <span class="badge badge-cobalt">--via offer</span>` : "";
+    const offerBadge = isMinerRouteEligibleNow(m) ? ` <span class="badge badge-cobalt">--via offer</span>` : "";
     const moeBadge = m.is_moe_low_gn
       ? ` <span class="badge badge-crimson">${state.lang === "zh" ? "MoE 低权" : "MoE Low G_n"}</span>`
       : "";
@@ -974,6 +1081,21 @@ function renderMinersTable() {
          <div class="endpoint-sub">${escapeHtml(modelMeta)}${offerBadge}${moeBadge}</div>`
       : `<span class="endpoint-sub">--</span>`;
 
+    let blockedLabel;
+    if (staleNow) {
+      blockedLabel = state.lang === "zh" ? "报价陈旧·待复检" : "Stale · Re-verify";
+    } else if (m.verification_tier === "identity_mismatch" || op?.status === "identity_mismatch") {
+      blockedLabel = state.lang === "zh" ? "身份不匹配·已拦截" : "Blocked: Mismatch";
+    } else if (op?.status === "no_capacity") {
+      blockedLabel = state.lang === "zh" ? "503 满载·只读" : "Read-only: FULL";
+    } else if (op?.status === "rate_limited") {
+      blockedLabel = state.lang === "zh" ? "429 限流·只读" : "Read-only: 429";
+    } else if (snap.network?.finalized_head_trusted === false) {
+      blockedLabel = state.lang === "zh" ? "终局头异常·禁发" : "Paused: RPC";
+    } else {
+      blockedLabel = state.lang === "zh" ? "只读·无可用 Offer" : "Read-only";
+    }
+
     const actionHtml = cliCmd
       ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
            <button class="btn btn-sm btn-emerald" data-action="copy-cli" data-ep="${escapeHtml(m.endpoint)}">${escapeHtml(
@@ -983,7 +1105,7 @@ function renderMinersTable() {
           state.expandedRow === m.endpoint ? "−" : "+"
         }</button>
          </div>`
-      : `<span class="endpoint-sub">${state.lang === "zh" ? "缺 SS58/模型" : "Missing addr"}</span>`;
+      : `<span class="endpoint-sub">${escapeHtml(blockedLabel)}</span>`;
 
     rowsHtml.push(`
       <tr>
@@ -1006,13 +1128,14 @@ function renderMinersTable() {
     `);
 
     if (state.expandedRow === m.endpoint && cliCmd) {
-      const advisory = m.has_active_offer
-        ? state.lang === "zh"
-          ? "0.12.0 提醒：Testnet 尚无官方默认 offer indexer，直接运行 --via offer 需同时指定 --indexer <URL>（或用本地单 offer 代理服务转发 POST /session/offer）。"
-          : "CLI 0.12.0 note: Testnet has no built-in offer indexer — pass --indexer <URL> (or serve this miner's live POST /session/offer locally) when running --via offer."
-        : state.lang === "zh"
-        ? "提示：该节点当前未返回可用 Live Offer，--via auto 可能会降级为 forceOpen（高 Gas 时易锁仓），建议优先选带 LIVE OFFER 绿标的节点。"
-        : "Note: No live offer slot detected; --via auto may fall back to forceOpen. Prefer nodes marked LIVE OFFER.";
+      const cliVer =
+        state.upstream?.compatibility?.cli_command_tested ||
+        state.policy?.compatibility?.cli_command_tested_version ||
+        "0.12.0";
+      const advisory =
+        state.lang === "zh"
+          ? `CLI v${cliVer} 提示：Testnet 无默认 offer indexer，运行 --via offer 需同时传入 --indexer <URL>（或转发该节点实时 POST /session/offer）；开单前请确认报价未超过 8 分钟且未过期。`
+          : `CLI v${cliVer} note: Testnet has no default offer indexer — pass --indexer <URL> (or serve this miner's live POST /session/offer) with --via offer, and re-verify before locking escrow.`;
       rowsHtml.push(`
         <tr class="cmd-preview-row">
           <td colspan="7">
@@ -1516,14 +1639,17 @@ function computeMinerRoi() {
       gas.status === "ok" && gas.miner_min_float_flop != null
         ? `${Number(gas.miner_min_float_flop).toFixed(2)} FLOP`
         : "1.3058 × mult FLOP";
+    const specVer = state.snapshot?.network?.runtime?.spec_version || 1014049;
     tipEl.innerHTML =
       state.lang === "zh"
-        ? `<strong>minEscrow + forceAck 矿工防亏提示：</strong>仅提高 <code>minEscrow</code> 拦不住低价 <code>force-open</code>，必须同步设置 worker <code>forceAck</code> 门限；在 1014047 下须维持活期浮存 &ge; <code>${escapeHtml(
+        ? `<strong>minEscrow + forceAck 矿工防亏提示：</strong>仅提高 <code>minEscrow</code> 拦不住低价 <code>force-open</code>，必须同步设置 worker <code>forceAck</code> 门限；在 Runtime ${escapeHtml(
+            specVer
+          )} 下须维持活期浮存 &ge; <code>${escapeHtml(
             liveFloat
           )}</code> 防止 1010 断流。`
         : `<strong>minEscrow + forceAck Miner Tip:</strong> Raising <code>minEscrow</code> alone does NOT block unprofitable <code>force-open</code> channels — also set worker <code>forceAck</code> floors and hold &ge; <code>${escapeHtml(
             liveFloat
-          )}</code> liquid float under runtime 1014047 to avoid 1010 outages.`;
+          )}</code> liquid float under runtime ${escapeHtml(specVer)} to avoid 1010 outages.`;
   }
 
   const h100Flag = shareMode === "h100e" ? ` --h100e-weight ${h100eWeight}` : "";
@@ -1804,6 +1930,169 @@ function runVerifier() {
       : `UNLISTED: ${host} is not in the official domain list. NEVER enter mnemonics, private keys, or evidence.key — beware third-party order-referral/proxy phishing sites!`;
 }
 
+/* ---------- Module 4: Official Releases, Runtime Compatibility & Whitelisted Issue Radar ---------- */
+function safeOfficialUrl(url) {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (trimmed.startsWith("https://github.com/flop-labs/") || trimmed.startsWith("https://www.npmjs.com/package/@flop-labs/")) {
+    return trimmed;
+  }
+  return null;
+}
+
+function renderUpstreamRadar() {
+  const compatEl = document.getElementById("compat-strip");
+  const issuesEl = document.getElementById("upstream-issues-grid");
+  const syncBadge = document.getElementById("upstream-sync-badge");
+  if (!compatEl || !issuesEl) return;
+
+  const up = state.upstream || {};
+  const polCompat = state.policy?.compatibility || {};
+  const upCompat = up.compatibility || {};
+  const rt = state.snapshot?.network?.runtime || {};
+  const headTrusted = state.snapshot?.network?.finalized_head_trusted !== false;
+
+  const cliTested = upCompat.cli_command_tested || polCompat.cli_command_tested_version || "0.12.0";
+  const cliLatest = upCompat.cli_latest_published || up.npm?.cli?.version || up.releases?.cli?.version || "--";
+  const cliOutdated = Boolean(upCompat.cli_update_available);
+
+  const sdkInstalled = upCompat.sdk_verifier_installed || polCompat.sdk_verifier_installed_version || "0.17.1";
+  const sdkLatest = upCompat.sdk_latest_published || up.npm?.sdk?.version || up.releases?.sdk?.version || "--";
+  const sdkOutdated = Boolean(upCompat.sdk_update_available);
+
+  const specVer = rt.spec_version != null ? String(rt.spec_version) : "--";
+  const rtCompat = rt.compatibility || "unknown";
+
+  // Keep CLI generator heading aligned dynamically (zero version drift)
+  const cmdTitle = document.getElementById("cmd-builder-title");
+  if (cmdTitle) {
+    cmdTitle.textContent =
+      state.lang === "zh"
+        ? `CLI 生成器 (tested @flop-labs/cli@${cliTested} · RT ${specVer} · 仅 route_eligible):`
+        : `CLI Builder (tested @flop-labs/cli@${cliTested} · RT ${specVer} · route_eligible only):`;
+  }
+
+  if (syncBadge) {
+    if (up.fetched_at_utc) {
+      syncBadge.className = up.degraded ? "badge badge-amber" : "badge badge-emerald";
+      syncBadge.textContent = `${up.degraded ? "DEGRADED" : "SYNCED"} · ${up.fetched_at_utc}`;
+    } else {
+      syncBadge.className = "badge badge-neutral";
+      syncBadge.textContent = state.lang === "zh" ? "本地策略基线" : "LOCAL POLICY BASELINE";
+    }
+  }
+
+  const cliRelUrl = safeOfficialUrl(up.releases?.cli?.html_url || up.npm?.cli?.url);
+  const sdkRelUrl = safeOfficialUrl(up.releases?.sdk?.html_url || up.npm?.sdk?.url);
+
+  compatEl.innerHTML = `
+    <div class="compat-card">
+      <div class="compat-card-head">
+        <span>@flop-labs/cli</span>
+        <span class="badge ${cliOutdated ? "badge-amber" : "badge-emerald"}">${
+    cliOutdated ? (state.lang === "zh" ? "上游已更新" : "UPDATE AVAIL") : "ALIGNED"
+  }</span>
+      </div>
+      <div class="compat-card-val">${escapeHtml(cliLatest)} <span style="font-size:11px;font-weight:400;color:var(--ink-muted);">latest</span></div>
+      <div class="compat-card-sub">${
+        state.lang === "zh" ? "命令实测基线" : "CLI tested"
+      }: <code>v${escapeHtml(cliTested)}</code>${
+    cliRelUrl ? ` · <a href="${escapeHtml(cliRelUrl)}" target="_blank" rel="noopener noreferrer">Release ↗</a>` : ""
+  }</div>
+    </div>
+
+    <div class="compat-card">
+      <div class="compat-card-head">
+        <span>@flop-labs/sdk</span>
+        <span class="badge ${sdkOutdated ? "badge-amber" : "badge-emerald"}">${
+    sdkOutdated ? (state.lang === "zh" ? "上游已更新" : "UPDATE AVAIL") : "ALIGNED"
+  }</span>
+      </div>
+      <div class="compat-card-val">${escapeHtml(sdkLatest)} <span style="font-size:11px;font-weight:400;color:var(--ink-muted);">latest</span></div>
+      <div class="compat-card-sub">${
+        state.lang === "zh" ? "验签依赖已装" : "Verifier installed"
+      }: <code>v${escapeHtml(sdkInstalled)}</code>${
+    sdkRelUrl ? ` · <a href="${escapeHtml(sdkRelUrl)}" target="_blank" rel="noopener noreferrer">Release ↗</a>` : ""
+  }</div>
+    </div>
+
+    <div class="compat-card">
+      <div class="compat-card-head">
+        <span>Chain Runtime</span>
+        <span class="badge ${
+          rtCompat === "compatible" ? "badge-emerald" : rtCompat === "unverified_new_runtime" ? "badge-crimson" : "badge-amber"
+        }">${escapeHtml(rtCompat.toUpperCase())}</span>
+      </div>
+      <div class="compat-card-val">spec ${escapeHtml(specVer)}</div>
+      <div class="compat-card-sub">${
+        state.lang === "zh" ? "已适配版本" : "Tested specs"
+      }: <code>${escapeHtml((rt.tested_spec_versions || polCompat.tested_runtime_spec_versions || [1014047, 1014049]).join(", "))}</code></div>
+    </div>
+
+    <div class="compat-card">
+      <div class="compat-card-head">
+        <span>Finalized RPC Head</span>
+        <span class="badge ${headTrusted ? "badge-emerald" : "badge-crimson"}">${
+    headTrusted ? "TRUSTED" : "UNTRUSTED"
+  }</span>
+      </div>
+      <div class="compat-card-val">#${fmtInt(state.snapshot?.network?.finalized_block)}</div>
+      <div class="compat-card-sub">${
+        headTrusted
+          ? state.lang === "zh"
+            ? "同块锚定头 / 运行时 / 费率 · 防回退已开启"
+            : "Same-block pinned header/runtime/fee · monotonic"
+          : escapeHtml(state.snapshot?.network?.finalized_head_error || "routing fail-closed")
+      }</div>
+    </div>
+  `;
+
+  const issues =
+    Array.isArray(up.issues) && up.issues.length
+      ? up.issues
+      : (state.policy?.upstream_tracker?.tracked_issues || []).map((i) => ({
+          ...i,
+          state: "unknown",
+          updated_at: null,
+          comments: null,
+          html_url: `https://github.com/flop-labs/network/issues/${i.number}`,
+        }));
+
+  if (!issues.length) {
+    issuesEl.innerHTML = `<div class="empty-state">No tracked upstream issues configured.</div>`;
+    return;
+  }
+
+  issuesEl.innerHTML = issues
+    .map((it) => {
+      const st = String(it.state || "unknown").toLowerCase();
+      const stCls = st === "open" ? "badge-emerald" : st === "closed" ? "badge-cobalt" : "badge-neutral";
+      const safeLink = safeOfficialUrl(it.html_url) || `https://github.com/flop-labs/network/issues/${Number(it.number) || ""}`;
+      const title = state.lang === "zh" ? it.title_zh || `Issue #${it.number}` : it.title_en || `Issue #${it.number}`;
+      const upd = it.updated_at ? it.updated_at.slice(0, 16).replace("T", " ") + "Z" : "--";
+      const cmts = it.comments != null ? `${fmtInt(it.comments)} ${state.lang === "zh" ? "条回复" : "comments"}` : "";
+      return `
+        <div class="issue-card">
+          <div class="issue-card-top">
+            <a class="mono" style="font-weight:700;" href="${escapeHtml(safeLink)}" target="_blank" rel="noopener noreferrer">
+              flop-labs/network#${escapeHtml(it.number)} ↗
+            </a>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <span class="badge badge-neutral">${escapeHtml(it.category || "policy")}</span>
+              <span class="badge ${stCls}">${escapeHtml(st.toUpperCase())}</span>
+            </div>
+          </div>
+          <div class="issue-card-title">${escapeHtml(title)}</div>
+          <div class="issue-card-meta">
+            <span>${state.lang === "zh" ? "最后更新" : "Updated"}: ${escapeHtml(upd)}</span>
+            ${cmts ? `<span>· ${escapeHtml(cmts)}</span>` : ""}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
 function renderAll() {
   renderKpis();
   renderGasRadar();
@@ -1814,6 +2103,7 @@ function renderAll() {
   computeMinerRoi();
   computeAgentRoi();
   renderPvTable();
+  renderUpstreamRadar();
   renderSecurityAndDiagnostics();
 }
 
@@ -1831,9 +2121,15 @@ function bindEvents() {
     applyLanguage();
   });
 
-  document.getElementById("btn-live-refresh").addEventListener("click", refreshLiveFromBrowser);
+  document.getElementById("btn-live-refresh").addEventListener("click", async () => {
+    await pollManifestUpdate(true);
+    await refreshLiveFromBrowser();
+  });
   document.getElementById("btn-refresh-models").addEventListener("click", refreshLiveFromBrowser);
-  document.getElementById("meta-freshness-badge")?.addEventListener("click", refreshLiveFromBrowser);
+  document.getElementById("meta-freshness-badge")?.addEventListener("click", async () => {
+    await pollManifestUpdate(true);
+    await refreshLiveFromBrowser();
+  });
 
   [
     "filter-search",
@@ -1999,16 +2295,9 @@ function seedLiveCountsIntoCalculators() {
     if (minersRange) minersRange.value = Math.min(15000, Math.max(1000, Math.round(liveMiners)));
   }
 
-  const liveAgents =
-    scan && Number.isFinite(Number(scan.active_agents)) && Number(scan.active_agents) > 0
-      ? Number(scan.active_agents)
-      : null;
-  if (liveAgents) {
-    const agNum = document.getElementById("agent-active-count");
-    const agRange = document.getElementById("agent-active-range");
-    if (agNum) agNum.value = Math.round(liveAgents);
-    if (agRange) agRange.value = Math.min(200000, Math.max(1000, Math.round(liveAgents)));
-  }
+  // Note (v0.3.2): Do NOT overwrite agent-active-count with raw FLOPScan active_agents,
+  // because cumulative/light accounts are not equal-split 10 FLOP/day full-cap competitors.
+  // Live FLOPScan raw & 24h faucet-implied full-cap equivalent are shown as reference hints instead.
 
   const refPrice = snap.protocol_economics?.epoch_price_per_gflop_flop;
   if (refPrice && Number.isFinite(Number(refPrice))) {
@@ -2017,24 +2306,175 @@ function seedLiveCountsIntoCalculators() {
   }
 }
 
+async function fetchJsonWithTimeout(url, timeoutMs = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { cache: "no-store", signal: controller.signal });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return await resp.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function joinDataUrl(baseUrl, relPath) {
+  const cleanBase = String(baseUrl || "./data").replace(/\/+$/, "");
+  const cleanRel = String(relPath || "").replace(/^\/+/, "");
+  return `${cleanBase}/${cleanRel}`;
+}
+
+async function loadTelemetryFromBase(baseUrl, sourceTag) {
+  let manifest = null;
+  try {
+    manifest = await fetchJsonWithTimeout(joinDataUrl(baseUrl, "manifest.json"), 4500);
+  } catch {
+    manifest = null;
+  }
+
+  const snapRel = manifest?.files?.snapshot || "snapshot.json";
+  const upRel = manifest?.files?.upstream || "upstream.json";
+  const [snapRes, upRes] = await Promise.allSettled([
+    fetchJsonWithTimeout(joinDataUrl(baseUrl, snapRel), 8000),
+    fetchJsonWithTimeout(joinDataUrl(baseUrl, upRel), 5000),
+  ]);
+  if (snapRes.status !== "fulfilled" || !snapRes.value || !Array.isArray(snapRes.value.miners)) {
+    throw new Error(snapRes.reason?.message || "Invalid snapshot payload");
+  }
+  state.manifest = manifest;
+  state.snapshot = snapRes.value;
+  state.upstream = upRes.status === "fulfilled" ? upRes.value : state.upstream;
+  state.dataSource = sourceTag;
+  state.dataBaseUrl = baseUrl;
+  state.snapshotId = manifest?.snapshot_id || snapRes.value.snapshot_id || snapRes.value.generated_at_utc;
+  state.upstreamCheckedAt = manifest?.upstream_checked_at_utc || state.upstream?.checked_at_utc || null;
+}
+
+async function pollManifestUpdate(manual = false) {
+  if (window.__FLOPPULSE_SNAPSHOT__) return false;
+  if (!manual && document.visibilityState !== "visible") return false;
+  state.lastPollMs = Date.now();
+  const r2Base = state.policy?.data_plane?.r2_public_base_url;
+  const candidateBase = state.dataSource === "r2" ? state.dataBaseUrl : r2Base || state.dataBaseUrl;
+  const candidateTag = candidateBase === r2Base && r2Base ? "r2" : "local";
+
+  try {
+    const manifest = await fetchJsonWithTimeout(joinDataUrl(candidateBase, "manifest.json"), 4500);
+    if (!manifest || !manifest.snapshot_id) return false;
+    const snapChanged = manifest.snapshot_id !== state.snapshotId || candidateTag !== state.dataSource;
+    const upChanged = manifest.upstream_checked_at_utc && manifest.upstream_checked_at_utc !== state.upstreamCheckedAt;
+    if (!snapChanged && !upChanged) {
+      state.manifest = manifest;
+      renderFreshnessBadge();
+      return false;
+    }
+
+    const tasks = [];
+    if (snapChanged) {
+      tasks.push(
+        fetchJsonWithTimeout(joinDataUrl(candidateBase, manifest.files?.snapshot || "snapshot.json"), 8000).then(
+          (data) => {
+            if (data && Array.isArray(data.miners)) {
+              state.snapshot = data;
+              state.snapshotId = manifest.snapshot_id;
+              state.dataSource = candidateTag;
+              state.dataBaseUrl = candidateBase;
+            }
+          }
+        )
+      );
+    }
+    if (snapChanged || upChanged) {
+      tasks.push(
+        fetchJsonWithTimeout(joinDataUrl(candidateBase, manifest.files?.upstream || "upstream.json"), 5000)
+          .then((data) => {
+            if (data) {
+              state.upstream = data;
+              state.upstreamCheckedAt = manifest.upstream_checked_at_utc || data.checked_at_utc || null;
+            }
+          })
+          .catch(() => {})
+      );
+    }
+    await Promise.all(tasks);
+    state.manifest = manifest;
+    renderAll();
+    if (manual) {
+      showToast(
+        state.lang === "zh"
+          ? `已同步最新快照 #${fmtInt(state.snapshot?.network?.finalized_block)}`
+          : `Synced latest snapshot #${fmtInt(state.snapshot?.network?.finalized_block)}`
+      );
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function startBackgroundTimers() {
+  const pollSec = Math.max(30, Number(state.policy?.data_plane?.manifest_poll_seconds) || DEFAULT_POLL_SECONDS);
+  setInterval(() => {
+    if (state.snapshot) {
+      renderFreshnessBadge();
+      renderMinersTable();
+    }
+  }, 60 * 1000);
+
+  setInterval(() => {
+    pollManifestUpdate(false);
+  }, pollSec * 1000);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (state.snapshot) {
+        renderFreshnessBadge();
+        renderMinersTable();
+      }
+      if (Date.now() - state.lastPollMs >= 45 * 1000) {
+        pollManifestUpdate(false);
+      }
+    }
+  });
+}
+
 async function init() {
   applyTheme();
   bindEvents();
 
   try {
+    state.policy = await fetchJsonWithTimeout("./data/policy.json", 3000);
+  } catch {
+    state.policy = null;
+  }
+
+  try {
     if (window.__FLOPPULSE_SNAPSHOT__) {
       state.snapshot = window.__FLOPPULSE_SNAPSHOT__;
+      state.dataSource = "injected";
     } else {
-      const resp = await fetch("./data/snapshot.json", { cache: "no-store" });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      state.snapshot = await resp.json();
+      const r2Base = state.policy?.data_plane?.r2_public_base_url;
+      const localBase = state.policy?.data_plane?.fallback_local_base_url || "./data";
+      let loaded = false;
+      if (r2Base && typeof r2Base === "string" && r2Base.startsWith("https://")) {
+        try {
+          await loadTelemetryFromBase(r2Base, "r2");
+          loaded = true;
+        } catch {
+          loaded = false;
+        }
+      }
+      if (!loaded) {
+        await loadTelemetryFromBase(localBase, "local");
+      }
     }
     seedLiveCountsIntoCalculators();
     applyLanguage();
     applyPreset();
     computeDec9VoucherSim(true);
+    startBackgroundTimers();
   } catch (err) {
-    document.getElementById("miners-tbody").innerHTML = `<tr><td colspan="7" class="empty-state">Failed to load snapshot.json: ${escapeHtml(
+    document.getElementById("miners-tbody").innerHTML = `<tr><td colspan="7" class="empty-state">Failed to load telemetry: ${escapeHtml(
       err.message
     )}</td></tr>`;
   }

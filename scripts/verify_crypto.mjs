@@ -4,15 +4,9 @@
  *  1) POST /session/info-proof (v1 & v2, byte-identical to @flop-labs/sdk@0.17.1 miner-admission.js)
  *  2) POST /session/offer (via @flop-labs/sdk/compute-channel/offer-crypto)
  *
- * Reads one JSON payload from stdin:
- *   {
- *     "genesis_hash": "918abd...00",
- *     "finalized_block": 1318000 | null,
- *     "info_proofs": [{ "endpoint", "challenge", "expected_miner", "proof" }],
- *     "offers": [{ "endpoint", "expected_miner", "raw" }]
- *   }
- * Outputs one JSON result to stdout:
- *   { "ok": true, "sdk_version": "0.17.1", "info_proofs": { ep: {...} }, "offers": { ep: {...} } }
+ * Returns cryptographic verification booleans PLUS canonical identity-binding fields
+ * (`account_ss58`, `enclave_key_hex`, `model_hash_hex`, `precision`, `miner_matches_expected`)
+ * so the Python collector can enforce cross-artifact identity consistency strictly.
  */
 
 import { ready, sessionOfferMessage, verify } from "@flop-labs/sdk/compute-channel/offer-crypto";
@@ -205,12 +199,20 @@ function verifyInfoProofItem(item, expectedGenesisBytes) {
     sigOk = false;
   }
 
+  const identityFields = {
+    account_ss58: accountSs58,
+    account_hex: bareHex(account),
+    enclave_key_hex: bareHex(enclaveKey),
+    model_hash_hex: bareHex(modelIdentity.modelHash),
+    precision_code: modelIdentity.precision,
+    miner_matches_expected: minerMatchesExpected,
+    proof_version: backend ? 2 : 1,
+  };
+
   if (!sigOk) {
     return {
       crypto_verified: false,
-      account_ss58: accountSs58,
-      miner_matches_expected: minerMatchesExpected,
-      proof_version: backend ? 2 : 1,
+      ...identityFields,
       error: "sr25519_signature_invalid",
     };
   }
@@ -219,18 +221,14 @@ function verifyInfoProofItem(item, expectedGenesisBytes) {
     return {
       crypto_verified: false,
       signed_unready: true,
-      account_ss58: accountSs58,
-      miner_matches_expected: minerMatchesExpected,
-      proof_version: backend ? 2 : 1,
+      ...identityFields,
       error: "signed_not_ready",
     };
   }
 
   return {
     crypto_verified: true,
-    account_ss58: accountSs58,
-    miner_matches_expected: minerMatchesExpected,
-    proof_version: backend ? 2 : 1,
+    ...identityFields,
     error: null,
   };
 }
@@ -324,6 +322,17 @@ function verifyOfferItem(item, expectedGenesisBytes, finalizedBlock) {
     ...(offerObj.forward !== undefined ? { forward: offerObj.forward } : {}),
   };
 
+  const identityFields = {
+    miner_ss58: minerAddr,
+    miner_hex: bareHex(minerPubKey),
+    enclave_key_hex: bareHex(offer.enclaveKey),
+    model_hash_hex: bareHex(offer.modelHash),
+    precision_code: precision,
+    miner_matches_expected: minerMatchesExpected,
+    expiry_block: Number(expiry <= BigInt(Number.MAX_SAFE_INTEGER) ? expiry : 0n) || null,
+    max_duration_blocks: Number(maxDuration <= BigInt(Number.MAX_SAFE_INTEGER) ? maxDuration : 0n) || null,
+  };
+
   let sigOk = false;
   try {
     const msg = sessionOfferMessage(expectedGenesisBytes, offer);
@@ -331,7 +340,7 @@ function verifyOfferItem(item, expectedGenesisBytes, finalizedBlock) {
   } catch (err) {
     return {
       crypto_verified: false,
-      miner_matches_expected: minerMatchesExpected,
+      ...identityFields,
       error: `offer_verify_exception:${String(err?.message || err).slice(0, 100)}`,
     };
   }
@@ -344,9 +353,7 @@ function verifyOfferItem(item, expectedGenesisBytes, finalizedBlock) {
   return {
     crypto_verified: sigOk,
     expired,
-    miner_matches_expected: minerMatchesExpected,
-    expiry_block: Number(expiry <= BigInt(Number.MAX_SAFE_INTEGER) ? expiry : 0n) || null,
-    max_duration_blocks: Number(maxDuration <= BigInt(Number.MAX_SAFE_INTEGER) ? maxDuration : 0n) || null,
+    ...identityFields,
     error: !sigOk ? "offer_sr25519_signature_invalid" : expired ? "offer_expired" : null,
   };
 }

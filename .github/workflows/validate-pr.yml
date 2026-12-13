@@ -1,0 +1,42 @@
+name: Validate Community Seed PR (Offline Read-Only)
+
+on:
+  pull_request:
+    paths:
+      - "data/seed_miners.json"
+      - "data/policy.json"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-seed-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head (no credentials persisted)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Reject unreviewed policy.json mutations in fork PRs
+        run: |
+          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -qx "data/policy.json"; then
+            echo "## ⚠️ Protected Governance File Modified" >> "$GITHUB_STEP_SUMMARY"
+            echo "This PR modifies \`data/policy.json\`. External PRs must not change compatibility baselines, port allowlists, or tracked issue whitelists without direct maintainer sign-off." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Run offline seed_miners.json validator
+        run: |
+          git show "origin/${{ github.base_ref }}:data/seed_miners.json" > /tmp/base_seed_miners.json
+          python3 scripts/validate_pr.py \
+            --head-seed data/seed_miners.json \
+            --base-seed /tmp/base_seed_miners.json \
+            --policy data/policy.json \
+            --summary-out "$GITHUB_STEP_SUMMARY"

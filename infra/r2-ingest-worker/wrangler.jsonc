@@ -1,0 +1,28 @@
+{
+  "name": "floppulse-ingest",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-13",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "persist": true,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "persist": true
+    }
+  },
+  "r2_buckets": [
+    {
+      "binding": "FLOPPULSE_BUCKET",
+      "bucket_name": "floppulse-data"
+    }
+  ]
+}

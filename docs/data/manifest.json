@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.1.0",
+  "snapshot_id": "20261213T021841Z-9a04c54c",
+  "generated_at_utc": "2026-12-13T02:18:41Z",
+  "collector_version": "0.3.2",
+  "policy_version": "2026-12-13.1",
+  "finalized_block": 1335599,
+  "finalized_hash": "0xbee103a293b37e58b590fddbb6541287e5ca4f7ae2314cfcefe271a508b509f4",
+  "finalized_head_trusted": true,
+  "spec_version": 1014049,
+  "runtime_compatibility": "compatible",
+  "offer_stale_after_seconds": 480,
+  "counts": {
+    "route_eligible_miners": 21,
+    "crypto_verified_miners": 266,
+    "verified_ready_miners": 266,
+    "discovered_direct_miners": 504,
+    "identity_mismatch_miners": 2
+  },
+  "upstream_checked_at_utc": "2026-12-13T02:18:47Z",
+  "files": {
+    "snapshot": "snapshot.json",
+    "routes": "routes.json",
+    "health": "health.json",
+    "upstream": "upstream.json",
+    "latest_snapshot": "snapshot.json",
+    "latest_routes": "routes.json",
+    "latest_health": "health.json"
+  }
+}

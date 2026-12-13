@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>FlopPulse v0.3 — FLOP Testnet 实时 Offer 报价路由、12/9 算力效率与 ROI 门控面板</title>
+  <title>FlopPulse v0.3.2 — FLOP Testnet 实时 Offer 验签路由、官方动态雷达与 ROI 门控面板</title>
   <meta
     name="description"
-    content="FlopPulse v0.3 aggregates FLOP Testnet community miner directories (#1884), probes both POST /session/info-proof and live POST /session/offer quotes, syncs authoritative on-chain model G_n & VRAM from FLOPScan, models Dec 9 Vouchers = min(escrow, G_n * price), and tracks runtime 1014047 nextFeeMultiplier."
+    content="FlopPulse v0.3.2 aggregates FLOP Testnet community miner directories (#1884), enforces strict sr25519 + cross-artifact identity binding and same-block finalized RPC verification via Cloudflare R2 live feeds, tracks official releases & whitelisted issues, and models Dec 9 Vouchers = min(escrow, G_n * price)."
   />
   <link
     rel="icon"
@@ -41,8 +41,8 @@
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">FP</div>
         <div>
-          <div class="brand-title">FlopPulse <span class="badge badge-cobalt">v0.3</span></div>
-          <div class="brand-sub" data-i18n="brandSub">FLOP Testnet 实时 Offer 路由与 12/9 算力观测</div>
+          <div class="brand-title">FlopPulse <span class="badge badge-cobalt">v0.3.2</span></div>
+          <div class="brand-sub" data-i18n="brandSub">FLOP Testnet 实时 Offer 路由与官方变更雷达</div>
         </div>
       </div>
 
@@ -51,6 +51,7 @@
         <a href="#router" data-i18n="navRouter">实时 Offer 路由</a>
         <a href="#crowding" data-i18n="navCrowding">模型权重雷达</a>
         <a href="#roi" data-i18n="navRoi">12/9 模拟 &amp; ROI</a>
+        <a href="#upstream-radar" data-i18n="navUpstream">官方动态</a>
         <a href="#security" data-i18n="navSecurity">防骗与数据源</a>
       </nav>
 
@@ -74,14 +75,15 @@
       <div>
         <h1 data-i18n="heroTitle">FLOP Testnet 实时 Offer 报价路由与 12/9 算力效率指挥台</h1>
         <p class="masthead-lead" data-i18n="heroLead">
-          v0.3 在 POST /session/info-proof 验签基础上并发探查实时 POST /session/offer 报价与满载状态，接入 FLOPScan 权威链上模型 G_n 与显存门槛，内置 12/9 新规 min(escrow, G_n×price) 模拟器及 runtime 1014047 Gas 雷达。
+          v0.3.2 升级同块终局 RPC 锚定、严格 sr25519 跨工件身份一致校验、Cloudflare R2 独立数据面 60s 自动轮询与官方版本/议题变更雷达；未通过全链路校验或已过期的节点一律禁发支付命令。
         </p>
       </div>
       <div class="masthead-meta">
         <div class="meta-row">
           <span data-i18n="snapshotTimeLabel">快照时间 (UTC):</span>
           <strong id="meta-snapshot-time">--</strong>
-          <span id="meta-freshness-badge" class="badge badge-neutral freshness-badge" title="Click to refresh live CORS APIs">--</span>
+          <span id="meta-freshness-badge" class="badge badge-neutral freshness-badge" title="Click to refresh live feeds">--</span>
+          <span id="meta-data-source-badge" class="badge badge-neutral">--</span>
         </div>
         <div class="meta-row">
           <span data-i18n="genesisLabel">创世哈希:</span>
@@ -137,7 +139,7 @@
 
       <div class="gas-cell">
         <div class="gas-cell-head">
-          <span class="gas-label" data-i18n="gasFloatLabel">1014047 矿工浮存红线</span>
+          <span class="gas-label" data-i18n="gasFloatLabel">Runtime 矿工浮存红线</span>
           <span class="badge badge-amber">1.3058 × mult</span>
         </div>
         <div id="gas-float-val" class="gas-value">--</div>
@@ -230,7 +232,7 @@
         <!-- Direct Session Command Customizer -->
         <div class="cmd-config">
           <div class="cmd-config-group">
-            <strong data-i18n="cmdBuilderTitle">CLI 生成器 (@flop-labs/cli@0.12.0 · RT 1014047):</strong>
+            <strong id="cmd-builder-title" data-i18n="cmdBuilderTitle">CLI 生成器 (仅对 route_eligible 节点签发 --via offer):</strong>
             <label>
               <input id="cmd-starter-mode" type="checkbox" />
               <span data-i18n="cmdNewWallet">新钱包破冰 (--new-wallet)</span>
@@ -240,7 +242,7 @@
               <input id="cmd-max-flop" class="input" type="number" min="0.05" max="100" step="0.05" placeholder="auto" />
             </label>
           </div>
-          <span class="badge badge-amber" data-i18n="d0403Hint">0.12.0 提示：Testnet --via offer 需配合 --indexer &lt;URL&gt;；命令已注入 60s 安全 --max-tokens</span>
+          <span class="badge badge-amber" data-i18n="d0403Hint">安全门控：仅通过 sr25519 + 跨工件身份一致 + 未过期校验的节点允许复制 CLI；超 8 分钟报价自动降级防误付</span>
         </div>
 
         <!-- Miners Table -->
@@ -690,16 +692,35 @@
       </div>
     </section>
 
-    <!-- Module 4: Anti-Scam Verifier & Collector Diagnostics -->
+    <!-- Module 4: Official Releases, Runtime Compatibility & Whitelisted Issue Radar (v0.3.2) -->
+    <section id="upstream-radar" class="panel" aria-labelledby="upstream-heading">
+      <div class="panel-header">
+        <div class="panel-title-group">
+          <h2 id="upstream-heading" data-i18n="upstreamHeading">4. 官方版本兼容性 &amp; 关键议题变更雷达</h2>
+          <p class="panel-desc" data-i18n="upstreamDesc">
+            只读追踪 flop-labs/network 正式 Release、npm 最新包、链上 Runtime spec_version 与人工白名单议题状态；外部信息绝不自动改写本地策略或路由安全规则。
+          </p>
+        </div>
+        <span id="upstream-sync-badge" class="badge badge-neutral">--</span>
+      </div>
+
+      <div class="panel-body">
+        <div id="compat-strip" class="compat-strip"></div>
+        <h3 style="margin:0 0 10px;font-size:14px;" data-i18n="trackedIssuesTitle">白名单追踪的官方核心议题（仅读取状态与更新时间，标题由本地 policy.json 人工审定）</h3>
+        <div id="upstream-issues-grid" class="issues-grid"></div>
+      </div>
+    </section>
+
+    <!-- Module 5: Anti-Scam Verifier & Collector Diagnostics -->
     <section id="security" class="panel" aria-labelledby="security-heading">
       <div class="panel-header">
         <div class="panel-title-group">
-          <h2 id="security-heading" data-i18n="secHeading">4. 官方域名/假币即时核验 &amp; 采集器健康诊断</h2>
+          <h2 id="security-heading" data-i18n="secHeading">5. 官方域名/假币即时核验 &amp; 采集器健康诊断</h2>
           <p class="panel-desc" data-i18n="secDesc">
-            对照 flop.finance/official/ 核验任何链接或代币地址；透明展示全部上游端点、FLOPScan 模型表与实时 /session/offer 探活覆盖诊断。
+            对照 flop.finance/official/ 核验任何链接或代币地址；透明展示全部上游端点、FLOPScan 模型表、R2 数据面状态与实时 /session/offer 探活覆盖诊断。
           </p>
         </div>
-        <span id="collector-mode-badge" class="badge badge-neutral">Actions 20m Collector · v0.3</span>
+        <span id="collector-mode-badge" class="badge badge-neutral">R2 Live Collector · v0.3.2</span>
       </div>
 
       <div class="panel-body">
@@ -744,7 +765,7 @@
   <footer class="site-footer">
     <div class="container footer-inner">
       <div>
-        <strong>FlopPulse v0.3</strong> · <span data-i18n="footerTag">非官方社区开源工具，无任何私募/代币/资金托管；全部数据源自公开 Testnet API、FLOPScan 与 GitHub #1884 社区目录。</span>
+        <strong>FlopPulse v0.3.2</strong> · <span data-i18n="footerTag">非官方社区开源工具，无任何私募/代币/资金托管；全部数据源自公开 Testnet API、FLOPScan 与 GitHub #1884 社区目录（未做链上 MinerRegistry 注册表校验，仅做 sr25519 自签身份与跨工件一致性核验）。</span>
       </div>
       <div class="mono">
         <a href="https://flop.finance/official/" target="_blank" rel="noopener noreferrer">flop.finance/official</a>
