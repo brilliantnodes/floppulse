@@ -3283,8 +3283,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--copy-to",
-        type=Path,
-        default=default_root / "docs" / "data" / "snapshot.json",
+        type=str,
+        default=str(default_root / "docs" / "data" / "snapshot.json"),
         help="Secondary static site snapshot copy path (pass '' to disable)",
     )
     parser.add_argument(
@@ -3394,13 +3394,15 @@ def main(argv: list[str] | None = None) -> int:
         _atomic_write_text(args.output.parent / "upstream.json", upstream_json)
     _atomic_write_text(args.output.parent / "manifest.json", manifest_json)
 
-    if args.copy_to and str(args.copy_to) != "":
-        _atomic_write_text(args.copy_to, serialized)
-        _atomic_write_text(args.copy_to.parent / "routes.json", routes_json)
-        _atomic_write_text(args.copy_to.parent / "health.json", health_json)
+    copy_to_str = (args.copy_to or "").strip()
+    if copy_to_str:
+        copy_to_path = Path(copy_to_str)
+        _atomic_write_text(copy_to_path, serialized)
+        _atomic_write_text(copy_to_path.parent / "routes.json", routes_json)
+        _atomic_write_text(copy_to_path.parent / "health.json", health_json)
         if upstream_json is not None:
-            _atomic_write_text(args.copy_to.parent / "upstream.json", upstream_json)
-        _atomic_write_text(args.copy_to.parent / "manifest.json", manifest_json)
+            _atomic_write_text(copy_to_path.parent / "upstream.json", upstream_json)
+        _atomic_write_text(copy_to_path.parent / "manifest.json", manifest_json)
 
     if args.state_file is not None:
         _atomic_write_text(
