@@ -1,43 +1,95 @@
-# FlopPulse v0.3 — FLOP Testnet Live Offer Router, Dec 9 Compute Telemetry & ROI Gate
+# FlopPulse v0.3.1 — Cryptographically Verified FLOP Testnet Offer Router & Health Feeds
+
+[![Live Dashboard](https://img.shields.io/badge/Dashboard-mashutong.github.io%2Ffloppulse-10b981)](https://mashutong.github.io/floppulse/)
+[![routes.json](https://img.shields.io/badge/JSON%20API-routes.json-2563eb)](https://mashutong.github.io/floppulse/data/routes.json)
+[![health.json](https://img.shields.io/badge/Diagnostics-health.json-6366f1)](https://mashutong.github.io/floppulse/data/health.json)
+[![Verifier](https://img.shields.io/badge/sr25519-%40flop--labs%2Fsdk%200.17.1-f59e0b)](scripts/verify_crypto.mjs)
 
 > **Unofficial open-source community tool for FLOP Network (`@flop_labs`).**  
-> No token, no fundraising, no wallet custody. Grounded in live public Testnet APIs, FLOPScan on-chain registry, Substrate RPC (`runtime 1014047`), and GitHub [`flop-labs/network#1884`](https://github.com/flop-labs/network/issues/1884).
-
-## Why FlopPulse v0.3? / 核心升级亮点
-
-1. **Live `POST /session/offer` Probing & Dust/Capacity Guards (点亮 84% 报价黑箱)**
-   - After verifying endpoints via `POST /session/info-proof` (fresh 64-char hex challenge + `genesis_hash` + sr25519 signature), the collector concurrently probes **`POST /session/offer`** on every verified node to illuminate live `minEscrow`, `maxDuration`, `maxTurns`, **`503 FULL` (no free capacity)** states, and **`< 0.05 FLOP` dust quote traps** (e.g., `1e-6 FLOP`).
-   - Adds multi-criteria sorting (**Health Score**, **Best `G_n/FLOP`**, **Lowest Escrow**, **Lowest Latency**, **Most 24h Settled**), a **Hide 503 FULL** chip, full list expansion (no 60-row hard cap), and **`@flop-labs/cli@0.12.0`** command generation with calibrated 60s-safe `--max-tokens` (`256` for 32B/27B, `384` for 14B/8B/4B/1.7B) plus explicit Testnet `--indexer` / `forceOpen` advisories.
-2. **Authoritative FLOPScan Model Registry & Dec 9 Compute Radar**
-   - Syncs **`https://testnet.flopscan.io/api/models`** dynamically for authoritative `gflopsPerToken`, `minVramGb`, and `epochPricePerGflop` — automatically covering newly listed models (`qwen/qwen3.8-27b`, `qwen/qwen3-coder-30b-a3b-instruct-fp8`, etc.) without stale hardcoded tables.
-   - Flags **MoE low-`G_n` traps** (`30B-A3B` models yielding only `7 G_n/tok`), displays per-model live offer availability & minimum real escrow, and highlights high-efficiency `qwen/qwen3-14b` (`30 G_n/tok`) and `qwen/qwen3-32b-fp8` (`66 G_n/tok`).
-3. **Dec 9 Voucher Compute/Escrow Simulator (`Vouchers = min(escrow, G_n × fixed_price)`)**
-   - Interactive simulator showing whether a session is **Compute-Bound** or **Escrow-Capped**, how much `G_n` is required to saturate an escrow (e.g., `0.50 FLOP` = `25M G_n` at `2e-8 FLOP/G_n`), 60s single-turn timeout guardrails, multi-turn compound reliability risk, and capital savings vs `2.50 FLOP` offers.
-   - Preserves exact `flop_roi_model.py` unlock-PV parity for Miner GPU gating (with Dec 9 private-cluster & retroactive-recalc risk banner) and the 1.2B Agent pool.
-4. **Runtime `1014047` Gas Shock Radar & Snapshot Freshness Monitoring**
-   - Direct JSON-RPC `state_getStorage` monitoring of `TransactionPayment.NextFeeMultiplier`, live **`1.3058 × mult`** miner float red line, green/amber/red Agent windows, and public Broker zero-voucher warning.
-   - Displays a clickable **Snapshot Freshness Badge** (`Fresh` / `Aged` / `Stale`) with live browser CORS refresh for Gateway `/v1/models` and Faucet `/limits`, backed by a `*/20 * * * *` GitHub Actions collector cadence tuned to avoid free-tier cron throttling.
-5. **Anti-Scam & Miner Phishing Guard**
-   - Verifies domains against [`flop.finance/official/`](https://flop.finance/official/), warns against known unofficial Solana Pump.fun fake `$FLOP` tokens, and flags third-party order-referral/proxy phishing sites asking miners for private keys.
+> No token, no fundraising, no wallet custody. Refreshed **every 10 minutes** by an isolated wallet-less collector verifying live miner endpoints with `@flop-labs/sdk@0.17.1` `sr25519` signatures, Substrate RPC (`runtime 1014049`), and community directories from [`flop-labs/network#1884`](https://github.com/flop-labs/network/issues/1884).
 
 ---
 
-## Quick Start (Local)
+## Live Read-Only JSON Feeds (Updated Every 10 Minutes)
+
+All feeds are static HTTPS JSON hosted on GitHub Pages (CORS-friendly, zero API key required):
+
+| Feed | URL | Purpose |
+|---|---|---|
+| **Compact Verified Routes** | [`https://mashutong.github.io/floppulse/data/routes.json`](https://mashutong.github.io/floppulse/data/routes.json) | `sr25519`-verified miners with live `offer_status`, `min_escrow_flop`, `max_duration_blocks`, `expiry_block`, `gn_per_flop_index`, 24h on-chain done rate, and live `gas_radar` |
+| **Directory & Source Health** | [`https://mashutong.github.io/floppulse/data/health.json`](https://mashutong.github.io/floppulse/data/health.json) | Per-directory pre-budget discovery vs. probed/skipped/`sr25519`-verified counts, RPC `finalized_block`, and upstream source health |
+| **Full Dashboard Snapshot** | [`https://mashutong.github.io/floppulse/data/snapshot.json`](https://mashutong.github.io/floppulse/data/snapshot.json) | Complete dataset powering the interactive web UI (models, miners, Dec 9 economics, ROI constants, anti-scam registry) |
+| **Interactive Web UI** | [`https://mashutong.github.io/floppulse/`](https://mashutong.github.io/floppulse/) | Live offer router, Gas Radar, Dec 9 Voucher simulator, and domain/contract anti-scam verifier |
+
+### 3-Line Agent Integration Example
+
+> **Important:** Treat `routes.json` as a 10-minute pre-filter to skip unreachable, spoofed, dust, or `503 FULL` nodes — always re-probe `/session/offer` (or pass `--via offer`) right before locking escrow on-chain.
 
 ```bash
-# 1. Collect a fresh live snapshot with /session/info-proof & /session/offer probes (Python 3.12 stdlib only)
-python3 scripts/collect.py --max-probes 260 --probe-workers 28 --probe-timeout 5.0 --offer-timeout 4.5
+# List top 5 sr25519-verified miners currently serving live offers (<= 1.0 FLOP escrow), sorted by G_n/FLOP
+curl -s https://mashutong.github.io/floppulse/data/routes.json | jq -r '
+  "block=\(.finalized_block) gas=\(.gas_radar.next_fee_multiplier)x (\(.gas_radar.tier))",
+  (.routes
+    | map(select(.crypto_verified == true and .offer_status == "available" and .offer_crypto_verified == true and .starter_safe == true))
+    | sort_by(-(.gn_per_flop_index // 0))
+    | .[:5][]
+    | "\(.model) | \(.min_escrow_flop) FLOP | \(.gn_per_flop_index) G_n/FLOP | \(.latency_ms)ms | \(.endpoint)")'
+```
 
-# 2. Run automated test suite & linter
+```bash
+# Inspect per-directory pre-budget discovery vs probe budget coverage (no hidden truncation)
+curl -s https://mashutong.github.io/floppulse/data/health.json | jq -r '
+  .directories[] | "\(.id): raw=\(.raw_rows) discovered=\(.discovered_endpoints) probed=\(.probed_endpoints) skipped=\(.budget_skipped_endpoints) sr25519=\(.crypto_verified_endpoints) offer_avail=\(.offer_available_endpoints)"'
+```
+
+---
+
+## What's New in v0.3.1 (Credibility & Freshness Upgrade)
+
+1. **Real `sr25519` Cryptographic Verification (`@flop-labs/sdk@0.17.1`)**
+   - Every probed `POST /session/info-proof` (v1 & v2) and `POST /session/offer` response is batch-verified in [`scripts/verify_crypto.mjs`](scripts/verify_crypto.mjs) using `@flop-labs/sdk/compute-channel/offer-crypto` + `@polkadot/util-crypto` `sr25519Verify` against the fresh 32-byte challenge, Testnet `genesis_hash`, and `finalized_block` expiry.
+   - All-zero and tampered signatures are mathematically rejected. Miners are classified into 4 explicit trust tiers: `settled_verified`, `offer_verified`, `identity_verified`, and `format_only` (only if run offline with `--skip-crypto-verify`).
+2. **Accurate `429` vs `503 FULL` vs `503 Maintenance` Classification**
+   - Stops lumping HTTP `429` rate limits or generic proxy/maintenance `503` responses into `503 FULL`. Distinguishes `available`, `no_capacity`, `rate_limited`, `service_unavailable`, `expired_offer`, `invalid_signature`, and `dust_quote` (`< 0.05 FLOP`).
+3. **Runtime `1014049` Gas Radar (`50×` SDK Pre-Open Ceiling / `100×` Chain Cap)**
+   - Reads `TransactionPayment.NextFeeMultiplier` and `finalized_block` directly via Substrate JSON-RPC (`<15×` green / `15–50×` amber / `>50×` red `SDK BLOCKED`, matching `@flop-labs/sdk`'s default `50×` direct-session refusal ceiling on runtime `>= 1014049`).
+4. **Per-Directory Pre-Budget Discovery Transparency & 10-Minute Freshness**
+   - Reports exact `raw_rows`, `discovered_endpoints`, `probed_endpoints`, `budget_skipped_endpoints`, and `crypto_verified_endpoints` for every curated community directory (default probe budget `320`, curated directories prioritized strictly ahead of `trackingport`).
+   - Refreshed every 10 minutes by an isolated, wallet-less `systemd` timer pushing via a repo-scoped deploy key (eliminating GitHub Actions free-tier cron delays).
+5. **Dec 9 Compute/Escrow Simulator & Anti-Scam Guard**
+   - Syncs authoritative `gflopsPerToken`, `minVramGb`, and `epochPricePerGflop` from `testnet.flopscan.io/api/models` (with automatic registry fallback when Gateway `/v1/models` returns 0 items), flags low-`G_n` MoE models (`7 G_n/tok`), simulates `Vouchers = min(escrow, G_n × fixed_price)`, and verifies domains/contracts against [`flop.finance/official/`](https://flop.finance/official/).
+
+---
+
+## Add Your Miner Fleet or Directory (PR Welcome)
+
+Operators already integrated include **TensorMesh** (`52` miners), **FlopMesh**, **TrackingPort**, **euinfer** (EU BF16 fleet), **Tayadesu**, **jiweiqi168**, **Collectif FLOP**, and **Silk Nodes**.
+
+To list your public directory API or standalone HTTPS miner endpoints, open a PR updating [`data/seed_miners.json`](data/seed_miners.json):
+- **Directory API** (`directories[]`): public HTTPS endpoint returning a JSON array (or `{"data": [...]}` / `{"miners": [...]}`) with `endpoint` (and optional `miner`, `model`, `minEscrowFlop`).
+- **Individual nodes** (`seed_endpoints[]`): public HTTPS `endpoint`, SS58 `miner` address, and `model` slug.
+- Curated directories and operator PR endpoints are automatically prioritized ahead of generic indexers in the `320`-endpoint probe budget.
+
+---
+
+## Run Locally
+
+```bash
+# 1. Install @flop-labs/sdk@0.17.1 verifier dependencies (one-time)
+(cd scripts && npm ci --no-audit --no-fund)
+
+# 2. Collect fresh snapshot + routes.json + health.json with real sr25519 verification
+python3 scripts/collect.py --max-probes 320 --probe-workers 28 --probe-timeout 5.0 --offer-timeout 4.5
+
+# 3. Run linter, JS syntax checks, and automated test suite
 ruff check scripts/collect.py tests/test_floppulse.py
+node --check scripts/verify_crypto.mjs && node --check docs/app.js
 pytest -v tests/test_floppulse.py
 
-# 3. Preview the static site locally
+# 4. Preview the static dashboard locally
 python3 -m http.server 8080 --directory docs
 ```
 
-## Deploy to GitHub Pages (Zero Cost / 免运维部署)
-
-1. Push this repository to GitHub.
-2. In **Settings → Pages**, set **Source** to **Deploy from a branch** → branch `main`, folder **`/docs`**.
-3. In **Settings → Actions → General**, allow **Read and write permissions** so [`.github/workflows/collect-snapshot.yml`](.github/workflows/collect-snapshot.yml) can refresh `data/snapshot.json` and `docs/data/snapshot.json` every 20 minutes.
+## License & Security
+- MIT License. FlopPulse is strictly read-only and never touches wallets, private keys, mnemonics, or `evidence.key`.
+- Security/scam reference: always verify official links at [`https://flop.finance/official/`](https://flop.finance/official/).
