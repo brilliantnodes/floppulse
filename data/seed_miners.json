@@ -57,6 +57,14 @@
       "url": "https://euinfer.stream/api/miners",
       "kind": "miners_api",
       "homepage": "https://euinfer.stream"
+    },
+    {
+      "id": "brilliantnodes",
+      "name": "Brilliant Nodes H100 Fleet (#1884)",
+      "operator": "brilliantnodes",
+      "url": "https://dash.mn.brilliantnodes.com/api/miners",
+      "kind": "miners_api",
+      "homepage": "https://dash.mn.brilliantnodes.com"
     }
   ],
   "seed_endpoints": [
